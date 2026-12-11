@@ -1,12 +1,12 @@
 """FastAPI-роутер AI-контура Zammad (вызывается из Airflow HttpOperator)."""
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.concurrency import run_in_threadpool
 
-from app.auth.deps import require_write
+from app.auth.deps import get_current_user
 from app.auth.schemas import User
 from app.config.settings import settings
-from app.db.repository import get_repository
 from app.zammad_ai import service
 from app.zammad_ai.lock import pipeline_lock
 from app.zammad_ai.db import execute, init_schema, q, taxonomy_version
@@ -23,17 +23,23 @@ from app.zammad_ai.schemas import (
 )
 
 router = APIRouter()
+bearer_scheme = HTTPBearer()
 
 
-async def require_pipeline_access(request: Request) -> User | None:
+async def require_pipeline_access(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+) -> User:
     """Пропускает Airflow по статическому service_token либо проверяет OAuth Яндекс.ID."""
     cfg = settings.zammadai
-    auth = request.headers.get("Authorization", "")
-    if cfg.service_token and auth == f"Bearer {cfg.service_token}":
-        return User(login="airflow", access="write")
     if not cfg.enabled:
         raise HTTPException(status_code=503, detail="Zammad AI pipeline is disabled")
-    return await require_write()
+    if cfg.service_token and credentials.credentials == cfg.service_token:
+        return User(login="airflow", access="write")
+    user = await get_current_user(request, credentials)
+    if user.access != "write":
+        raise HTTPException(status_code=403, detail="Write access required")
+    return user
 
 
 @router.post("/extract", response_model=ExtractResponse)

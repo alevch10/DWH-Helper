@@ -2,6 +2,10 @@
 
 from datetime import datetime, timezone
 
+import pytest
+
+from app.auth.schemas import User
+
 from app.config.settings import OllamaSettings
 from app.zammad_ai.rules import (
     TemplateMatcher,
@@ -258,3 +262,26 @@ def test_pipeline_lock_returns_429_when_busy(monkeypatch):
     monkeypatch.setattr(lock, "get_repository", lambda: FakeRepo(True))
     with lock.pipeline_lock("process"):
         pass
+
+
+@pytest.mark.asyncio
+async def test_require_pipeline_access_service_token_and_oauth(monkeypatch):
+    from fastapi import HTTPException
+    from fastapi.security import HTTPAuthorizationCredentials
+    from app.zammad_ai import router
+
+    monkeypatch.setattr(router.settings.zammadai, "enabled", True)
+    monkeypatch.setattr(router.settings.zammadai, "service_token", "secret")
+
+    creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials="secret")
+    user = await router.require_pipeline_access(None, creds)
+    assert user.login == "airflow" and user.access == "write"
+
+    async def fake_oauth(request, credentials):
+        return User(login="levchenko", access="read")
+
+    monkeypatch.setattr(router, "get_current_user", fake_oauth)
+    bad = HTTPAuthorizationCredentials(scheme="Bearer", credentials="other")
+    with pytest.raises(HTTPException) as exc:
+        await router.require_pipeline_access(None, bad)
+    assert exc.value.status_code == 403
