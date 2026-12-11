@@ -285,3 +285,16 @@ async def test_require_pipeline_access_service_token_and_oauth(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         await router.require_pipeline_access(None, bad)
     assert exc.value.status_code == 403
+
+
+def test_process_batch_accepts_llm_delay_override(monkeypatch):
+    from app.zammad_ai import service
+
+    monkeypatch.setattr(service, "_taxonomy_text", lambda: ("[1] Результаты", {1}, {}))
+    monkeypatch.setattr(service, "execute", lambda *a, **kw: [])
+    monkeypatch.setattr(service, "_build_matcher", lambda: None)
+    monkeypatch.setattr(service, "taxonomy_version", lambda: 1)
+
+    res = service.process_batch(limit=0, dry_run=True, llm_delay=0)
+    assert res["dry_run"] is True
+    assert res["processed"] == 0

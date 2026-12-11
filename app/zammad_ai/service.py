@@ -455,8 +455,9 @@ def process_batch(
     since_date: date | None = None,
 ) -> dict:
     cfg = settings.zammadai.model_copy()
+    ocfg = settings.ollama.model_copy()
     if llm_delay is not None:
-        cfg.delay = llm_delay
+        ocfg.delay = llm_delay
     if ignore_subjects is not None:
         cfg.ignore_subjects = ignore_subjects
     tax_text, valid_cats, sub_to_parent = _taxonomy_text()
@@ -484,7 +485,7 @@ def process_batch(
         tuple(params),
     )
 
-    client = OllamaClient(rate_limit_table=q("meta"))
+    client = OllamaClient(ocfg, rate_limit_table=q("meta"))
     matcher = _build_matcher()
     version = taxonomy_version()
     stats = {
