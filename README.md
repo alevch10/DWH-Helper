@@ -1,112 +1,177 @@
-# О приложении:
-Python приложение для работы с данными продуктовой аналитики. 
-Цель приложения: собирать данные из разных систем и приводить их в удобный формат для хранения внутри DWH компании. 
+# DWH Helper
+
+Python-приложение для работы с данными продуктовой аналитики.
+Цель приложения: собирать данные из разных систем (Amplitude, AppMetrica, Яндекс.Метрика, Zammad) и приводить их в удобный формат для хранения внутри DWH компании.
 
 Название: DWH Helper
-Описание: Приложение для работы с данными продуктовой аналитики. 
 Создатель: Андрей Левченко aa.levchenko@severmed.com
 
-## Стек: 
-- Python 3.13
-- FastAPI
-- uvicorn
-- httpx
-- Pydantic
-- psycopg2
-- boto3
+## Стек
 
-## Структура
+- Python 3.13
+- FastAPI + uvicorn
+- httpx (HTTP-клиенты)
+- Pydantic v2 / pydantic-settings
+- psycopg2 (PostgreSQL)
+- boto3 (S3)
+
+## Структура проекта
 
 ```
 app/
 ├── amplitude/             # Интеграция с Amplitude API
-│ ├── init.py
-│ ├── client.py            # Асинхронный клиент для выгрузки событий из Amplitude
-│ ├── router.py            # Эндпоинты для экспорта данных Amplitude
-│ ├── export_utils.py      # Собирает данные за временной промежуток в .ndjson
-│ └── init.py
+│   ├── client.py          # Асинхронный клиент для выгрузки событий из Amplitude
+│   ├── router.py          # Эндпоинты для экспорта данных Amplitude
+│   └── export_utils.py    # Сбор данных за период в .ndjson
 │
 ├── appmetrica/            # Интеграция с AppMetrica API
-│ ├── init.py
-│ ├── client.py            # Асинхронный клиент для AppMetrica
-│ ├── router.py            # Эндпоинты для работы с AppMetrica
-│ └── init.py
+│   ├── client.py          # Асинхронный клиент для AppMetrica
+│   └── router.py          # Эндпоинты для работы с AppMetrica
 │
 ├── auth/                  # Аутентификация и авторизация
-│ ├── init.py
-│ ├── deps.py              # Зависимости FastAPI (require_read, require_write)
-│ ├── schemas.py           # Pydantic-модели для токенов
-│ └── init.py
+│   ├── deps.py            # Зависимости FastAPI (require_read, require_write)
+│   └── schemas.py         # Pydantic-модели пользователя
+│
+├── bitrix/                # Клиент уведомлений Bitrix24
+│   └── client.py          # send_notification(): системное уведомление / сообщение в чат
 │
 ├── config/                # Конфигурация приложения
-│ ├── init.py
-│ ├── settings.py          # Pydantic BaseSettings с вложенными блоками (DB, S3, AppMetrica…)
-│ ├── logger.py            # Настройка логирования
-│ └── init.py
+│   ├── settings.py        # Pydantic BaseSettings с вложенными блоками (DB, S3, Zammad, Ollama…)
+│   └── logger.py          # Настройка логирования
 │
-├── db /                   # Работа с таблицами DB (PostgreSQL)
-│ ├── init.py              # Экспорт router
-│ ├── repository.py        # DBRepository – пул соединений, общие и специфические методы
-│ ├── router.py            # FastAPI‑эндпоинты для 8 таблиц (GET/POST)
-│ └── schemas.py           # Pydantic‑модели всех таблиц DB
+├── data_scout/            # Профилирование структуры данных в S3
+│   ├── service.py
+│   └── router.py          # GET /scout/data_analysis
 │
-├── etl/                   # ETL‑процессор: трансформация и загрузка в DB
-│ ├── init.py              # Загрузка field_mappings.yaml → MAPPINGS
-│ ├── schemas.py           # Pydantic-модели для процессора
-│ ├── field_mappings.yaml  # Конфиг маппинга (permanent + changeable)
-│ └── router.py            # POST /transform/user-properties
+├── db/                    # Работа с PostgreSQL DWH
+│   ├── repository.py      # DBRepository — пул соединений, батчинг, execute/upsert
+│   ├── router.py          # FastAPI-эндпоинты GET/POST для таблиц DWH
+│   └── schemas.py         # Pydantic-модели таблиц DWH
 │
-├── s3/                    # Операции с S3‑совместимым хранилищем
-│ ├── init.py
-│ ├── client.py            # Boto3 S3‑клиент (upload, download, list, delete, patch)
-│ ├── router.py            # Эндпоинты для работы с объектами S3
-│ └── init.py
+├── etl/                   # ETL-процессор: трансформация и загрузка в DB
+│   ├── field_mappings.yaml# Конфиг маппинга полей (permanent + changeable)
+│   ├── transformer.py
+│   ├── utils.py
+│   └── router.py          # POST /etl/transform/user-properties
 │
-├── yandex_metrika/        # Интеграция с Яндекс.Метрика
-│ ├── init.py
-│ ├── client.py            # Асинхронный клиент для Яндекс.Метрики
-│ ├── router.py            # Эндпоинты для работы с Яндекс.Метрикой
-│ ├── schemas.py           # Pydantic-модели
-│ ├── service.py           # Бизнес-логика
-│ └── init.py
+├── ollama/                # Универсальный клиент LLM Ollama
+│   └── client.py          # OllamaClient с rate limiter (локальный или через БД)
+│
+├── s3/                    # Операции с S3-совместимым хранилищем
+│   ├── client.py          # Boto3 S3-клиент (upload, download, list, delete, patch)
+│   └── router.py          # Эндпоинты для работы с объектами S3
+│
+├── yandex_metrika/        # Интеграция с Яндекс.Метрикой
+│   ├── client.py
+│   ├── schemas.py
+│   ├── services.py
+│   ├── ad_efficiency.py
+│   └── router.py
+│
+├── zammad_ai/             # AI-контур поддержки Zammad
+│   ├── zammad.py          # Клиент Zammad API (поиск, статьи, обновление полей, теги)
+│   ├── db.py              # Схема zammad_ai в DWH и SQL-хелперы
+│   ├── text_utils.py      # Очистка HTML, парсинг шапок, метрики жизненного цикла, FCR
+│   ├── rules.py           # Ignore-лист, спам, техсообщения, regex-парсер результатов, сходство ≥70%
+│   ├── lock.py            # Распределённая блокировка стадий (pg_try_advisory_lock → HTTP 429)
+│   ├── taxonomy.py        # Построение таксономии категорий с нуля через LLM
+│   ├── service.py         # Оркестрация: extract → process → sync → monitor
+│   ├── schemas.py         # Pydantic-модели запросов и ответов API
+│   └── router.py          # FastAPI-эндпоинты /zammad-ai/*
 │
 └── main.py                # Точка входа: создание FastAPI, подключение роутеров
 ```
 
 ## Конфигурация
-Переменные задаются в  `.env`, пример заполнения в `.env.example`
+
+Переменные задаются в `.env` (пример — в `.env.example`). Используется вложенный
+разделитель `_` (`env_nested_delimiter="_"`), поэтому блоки настроек не содержат
+подчёркиваний в имени (`db`, `s3`, `appmetrica`, `zammad`, `ollama`, `zammadai`, `bitrix`).
+
+### Основные блоки
+
+| Блок в `settings` | Префикс переменных | Назначение |
+|---|---|---|
+| `settings.db` | `DB_*` | Подключение к PostgreSQL DWH |
+| `settings.s3` | `S3_*` | S3-хранилище |
+| `settings.appmetrica` | `APPMETRICA_*` | AppMetrica API |
+| `settings.amplitude` | `AMPLITUDE_*` | Amplitude API (web/mobile) |
+| `settings.yandexmetrica` | `YANDEXMETRICA_*` | Яндекс.Метрика |
+| `settings.yandex` | `YANDEX_CLIENT_*` | OAuth Яндекс.ID |
+| `settings.zammad` | `ZAMMAD_*` | Подключение к Zammad API |
+| `settings.ollama` | `OLLAMA_*` | LLM Ollama и rate limiter |
+| `settings.zammadai` | `ZAMMADAI_*` | Параметры пайплайна классификации Zammad |
+| `settings.bitrix` | `BITRIX_*` | Уведомления в Bitrix24 |
+
+### Настройки Zammad AI, Ollama и Bitrix24
+
+```env
+# --- Zammad ---
+ZAMMAD_BASE_URL=
+ZAMMAD_API_TOKEN=change-me
+ZAMMAD_VERIFY_SSL=false
+
+# --- Ollama ---
+OLLAMA_BASE_URL=
+OLLAMA_MODEL=qwen3.8:27b
+# минимальная пауза между вызовами LLM в секундах (дефолт 15)
+OLLAMA_DELAY=15
+OLLAMA_CONCURRENCY=2
+OLLAMA_TIMEOUT=600
+OLLAMA_NUM_CTX=16384
+OLLAMA_MAX_CONV_CHARS=8000
+
+# --- Zammad AI pipeline ---
+ZAMMADAI_ENABLED=false
+# статический токен для Airflow (принимается как Bearer вместо OAuth Яндекс.ID)
+ZAMMADAI_SERVICE_TOKEN=
+ZAMMADAI_SCHEMA_NAME=zammad_ai
+ZAMMADAI_DEDUP_WINDOW_DAYS=1
+ZAMMADAI_BATCH_LIMIT=0
+ZAMMADAI_IGNORE_SUBJECTS=Undelivered Mail.*,Недоставленное сообщение,mailer-daemon,Delivery Status Notification,Your mailbox is almost full,Запрос отправки обследования по email,Запрос отправки анализа по email,Запрос отправки заключения врача по email,Обратная связь по функционалу FAQ.*
+ZAMMADAI_SPAM_SUBJECTS=
+# запись обратно в Zammad (по умолчанию выключена — dry-run)
+ZAMMADAI_WRITE_ENABLED=false
+ZAMMADAI_DIGITAL_PRODUCTS_TAG=Вопрос по цифровым продуктам
+ZAMMADAI_TECH_MESSAGES_TAG=Технические сообщения
+ZAMMADAI_SPAM_TAG=spam
+ZAMMADAI_DUPLICATE_TAG=Дубликат
+
+# --- Bitrix24 alerts ---
+BITRIX_ALERTS_ENABLED=false
+BITRIX_BASE_URL=https://tasks.avaclinic.ru
+BITRIX_TOKEN=
+BITRIX_USER_ID=
+BITRIX_CHAT_ID=
+BITRIX_SPIKE_RATIO=2.0
+BITRIX_SPIKE_MIN_COUNT=15
+BITRIX_WINDOW_HOURS=3
+BITRIX_COOLDOWN_HOURS=6
+```
 
 ## Модули приложения
 
-
 ### Amplitude Integration (`/amplitude`)
 
-Интеграция с сервисом [amplitude](http://app.amplitude.com/):
-- Позволяет выгружать сырые исторические данные. 
-- Отдает данные в формате файла, доступного для скачивания. 
--- Скачивает данные посуточно, накапливает в единый .ndjson файл и архивирует в .zip для загрузки.
+Интеграция с сервисом [Amplitude](http://app.amplitude.com/): выгружает сырые исторические данные посуточно в единый `.ndjson` и архивирует в `.zip` для скачивания.
 
-**Endpoints:**
 ```bash
 GET /amplitude/export?start=YYYYMMDD&end=YYYYMMDD&source=web|mobile
 ```
-- `start` — Start date (YYYYMMDD), hours default to 00
-- `end` — End date (YYYYMMDD), hours default to 23
-- `source` — `web` or `mobile` (selects credentials)
 
-**Example:**
+- `start` — начальная дата (YYYYMMDD), час по умолчанию `00`
+- `end` — конечная дата (YYYYMMDD), час по умолчанию `23`
+- `source` — `web` или `mobile`
+
+Пример:
 ```bash
 curl -OJ "http://localhost:8000/amplitude/export?start=20240201&end=20240207&source=web"
 ```
 
 ### AppMetrica Integration (`/appmetrica`)
 
-Интеграция с сервисом [appmetrica](https://appmetrica.yandex.ru/):
-- Позволяет выгружать сырые исторические данные. 
-- Отдает данные в формате файла, доступного для скачивания. 
--- Скачивает данные посуточно, накапливает в единый .json / .csv файл и архивирует в .zip для загрузки.
+Интеграция с [AppMetrica](https://appmetrica.yandex.ru/): выгрузка сырых данных посуточно в `.json` / `.csv` и архивация в `.zip`.
 
-**Endpoints:**
 ```bash
 GET /appmetrica/ping
 GET /appmetrica/export?skip_unavailable_shards=false&date_since=2026-02-12%2000%3A00%3A00&date_until=2026-02-12%2018%3A00%3A00&date_dimension=default&use_utf8_bom=true
@@ -114,44 +179,35 @@ GET /appmetrica/export?skip_unavailable_shards=false&date_since=2026-02-12%2000%
 
 ### YandexMetrica Integration (`/yandex_metrika`)
 
-Интеграция с сервисом [Яндекс.Метрика](https://metrika.yandex.ru/):
-- Позволяет выгружать сырые исторические данные. 
-- Отдает данные в формате файла, доступного для скачивания. 
--- Скачивает данные по частям, накапливает в единый .csv файл и архивирует в .zip для загрузки.
+Интеграция с [Яндекс.Метрикой](https://metrika.yandex.ru/): выгрузка данных по частям в `.csv` и архивация в `.zip`.
+
+### Data Scout (`/scout`)
+
+Профилирование структуры данных, лежащих в S3 (поиск `.zip`-архивов по префиксу и построение YAML-профиля схемы):
+
+```bash
+GET /scout/data_analysis?path=amplitude_exports/2024/
+```
 
 ### Auth
 
 Сервис аутентификации:
-- Использует OAuth токен Яндекс.ID для проверки личности. 
--- Токен выписывается по адресу: https://oauth.yandex.ru/authorize?response_type=token&client_id={CLIENT_ID} 
-- Разделяет и проверяет доступы:
--- require_read - доступ на чтение
--- require_write - доступ на запись / удаление / редактирование
-- Права выдаются путем прописывания логина в переменные:
--- AUTH_READ_ACCESS
--- AUTH_WRITE_ACCESS
+- Проверка личности через OAuth-токен Яндекс.ID: `https://oauth.yandex.ru/authorize?response_type=token&client_id={CLIENT_ID}`.
+- `require_read` — доступ на чтение, `require_write` — доступ на запись/изменение.
+- Права выдаются через переменные `AUTH_READ_ACCESS` и `AUTH_WRITE_ACCESS` (логины через запятую).
+- Для стадий пайплайна Zammad AI дополнительно поддерживается статический токен `ZAMMADAI_SERVICE_TOKEN` (используется Airflow).
 
 ### Config
 
-Пакет для конфигурации приложения:
-- Настройка переменных
-- Настройка логирования
-
+Пакет конфигурации приложения (`app/config/settings.py`) и логирования (`app/config/logger.py`). Новые интеграции описываются отдельным `BaseModel`-классом с простыми дефолтами и добавляются в `Settings`.
 
 ### DB (`/db`)
 
-Модуль для работы с 8 таблицами PostgreSQL:
-Ключевые особенности реализации:
-- PostgreSQL — подключение через psycopg2.pool.ThreadedConnectionPool
-- Единый репозиторий — все общие методы (insert_batch, select) + специфические (get_latest_changeable_for_ehrs, update_migrated_tmp)
-- Динамический расчёт лимита строк — на основе количества колонок в Pydantic-модели и протокольного лимита PostgreSQL (65 535 параметров). Используется SAFETY_FACTOR для запаса.
-- Автоматическое чанкование — разбиение по строкам, никаких проверок по байтам.
-- Возврат ID вставленных записей — через RETURNING (значения приводятся к строке).
-- Реальный подсчёт количества батчей — возвращается в поле batches.
-- Строгая валидация дат — event_time принимает только ISO 8601, невалидные данные вызывают HTTP 422.
-- Поддержка ON CONFLICT — для permanent_user_properties и changeable_user_properties.
-
-Обеспечивает **единый репозиторий** с пулом соединений, динамическим расчётом лимитов и строгой валидацией.
+Модуль для работы с таблицами PostgreSQL DWH:
+- Подключение через `psycopg2.pool.ThreadedConnectionPool` (`autocommit=True`, `RealDictCursor`).
+- Единый репозиторий `DBRepository`: общие методы (`insert_batch`, `select`, `execute`, `upsert_batch`, `get_raw_connection`) + специфические методы модулей.
+- Динамический расчёт лимита строк в INSERT с учётом лимита PostgreSQL (65 535 параметров) и `DB_SAFETY_FACTOR`.
+- Автоматическое чанкование, возврат ID через `RETURNING`, строгая валидация дат ISO 8601, `ON CONFLICT` для permanent/changeable свойств.
 
 **Таблицы:**
 - `events_part` — события пользователей с устройством и сессией
@@ -160,10 +216,11 @@ GET /appmetrica/export?skip_unavailable_shards=false&date_since=2026-02-12%2000%
 - `changeable_user_properties` — изменяемые свойства с историей
 - `technical_data` — техническая информация Amplitude
 - `tmp_event_properties` — свойства событий (JSONB)
-- `tmp_user_properties` — сырые свойства пользователей (JSONB) с флагом `migrated`. 
+- `tmp_user_properties` — сырые свойства пользователей (JSONB) с флагом `migrated`
 - `user_locations` — геолокационные данные
+- Схемы `yandex_metrika.*`, `amplitude_web.*`, `zammad_ai.*`
 
-**GET Endpoints** — выборка с фильтрацией и сортировкой:
+**GET Endpoints** (фильтрация по `pk`, `limit`, `sort_by`, `sort_dir`, `migrated`):
 ```bash
 GET /db/events-part
 GET /db/mobile-devices
@@ -174,22 +231,9 @@ GET /db/event-properties
 GET /db/user-properties
 GET /db/user-locations
 ```
-Параметры запроса (все опциональны):
-- pk — фильтр по первичному ключу (uuid, device_id, ehr_id)
-- limit — ограничение количества строк
-- sort_by — колонка для сортировки
-- sort_dir — направление: asc/desc (по умолч. asc)
-- migrated — (только для /user-properties) фильтр по флагу migrated
-Ответ:
-``` json
-{
-  "rows": [...],
-  "count": 10
-}
-```
-**POST Endpoints** — пакетная вставка:
 
-``` bash
+**POST Endpoints** — пакетная вставка (`{"data": [{...}, ...]}`):
+```bash
 POST /db/events-part
 POST /db/mobile-devices
 POST /db/permanent-user-properties
@@ -199,92 +243,71 @@ POST /db/event-properties
 POST /db/user-properties
 POST /db/user-locations
 ```
-Тело запроса:
-``` json
-{
-  "data": [{...}, {...}, ...]
-}
-```
-Ответ:
-```
-json
-{
-  "inserted_ids": ["3fa85f64-5717-4562-b3fc-2c963f66afa6", ...],
-  "count": 42,
-  "batches": 2
-}
-```
 
 ### ETL (`/etl`)
 
-Модуль для трансформации данных, задача которого, переложить данные системы аналитики в формат, который соответствует базе данных. 
+Трансформация данных систем аналитики в формат таблиц DWH по конфигу `field_mappings.yaml`.
 
 ### S3 (`/s3`)
 
-AWS S3 and S3-compatible storage operations with full CRUD support.
+Операции с S3-совместимым хранилищем (AWS S3 / Selectel / MinIO):
 
-**GET Endpoints:**
 ```bash
-GET /s3/objects?prefix=folder/
-GET /s3/object-info?key=object-key
-GET /s3/download?key=object-key
-```
-
-**POST Endpoints:**
-```bash
-POST /s3/upload?key=path/to/file
-Content-Type: multipart/form-data
-Body: [file content]
-```
-
-**PUT Endpoints:**
-```bash
-PUT /s3/update?key=path/to/file
-Content-Type: multipart/form-data
-Body: [file content]
-```
-
-**PATCH Endpoints:**
-```bash
-PATCH /s3/patch?key=path/to/file&offset=0
-Content-Type: multipart/form-data
-Body: [file content]
-```
-
-**DELETE Endpoints:**
-```bash
+GET    /s3/objects?prefix=folder/
+GET    /s3/object-info?key=object-key
+GET    /s3/download?key=object-key
+POST   /s3/upload?key=path/to/file      # multipart/form-data
+PUT    /s3/update?key=path/to/file      # multipart/form-data
+PATCH  /s3/patch?key=path/to/file&offset=0
 DELETE /s3/delete?key=path/to/file
 ```
 
-**Response Examples:**
+### Ollama (`app/ollama`)
 
-List objects:
-```json
-{
-  "prefix": "folder/",
-  "objects": [
-    {
-      "Key": "folder/file1.txt",
-      "LastModified": "2024-01-15T10:00:00Z"
-    }
-  ],
-  "count": 1
-}
-```
+Универсальный синхронный клиент `OllamaClient` (`app/ollama/client.py`):
+- Вызов `chat(system, user, schema=None)` со structured output (JSON Schema) и ретраями.
+- Rate limiter с паузой `OLLAMA_DELAY` (дефолт 15 сек):
+  - если передана `rate_limit_table` (например, `"zammad_ai.meta"`), время последнего вызова хранится в БД под `FOR UPDATE` — пауза соблюдается между всеми uvicorn-воркерами и контейнерами;
+  - иначе используется локальный потокобезопасный rate limiter.
 
-Upload response:
-```json
-{
-  "key": "path/to/file",
-  "etag": "\"abc123\"",
-  "version_id": "v123",
-  "size": 1024
-}
+### Bitrix24 (`app/bitrix`)
+
+Клиент `send_notification(message, cfg=None)` (`app/bitrix/client.py`) через входящий вебхук со скоупом `im`:
+- Если `BITRIX_CHAT_ID` пустой или числовой — отправляет системное уведомление (`im.notify.system.add`) пользователю `USER_ID` (по умолчанию — владельцу вебхука из URL `/rest/{user_id}/{token}/`).
+- Если `BITRIX_CHAT_ID=chatNNN` — отправляет сообщение (`im.message.add`) в групповой чат.
+
+### Zammad AI (`/zammad-ai`)
+
+AI-контур поддержки Zammad:
+- **Выгрузка:** инкрементальная загрузка тикетов и статей в схему `zammad_ai` DWH, парсинг шапок (`ФИО`, `ЭМК`, `Город`, `Телефон`, `Почта`, `Версия приложения`).
+- **Метрики:** `first_agent_response_at`, ответ клиента на уточняющий вопрос, FCR (реплики «Спасибо!» не считаются переоткрытием; автоответы клиники исключаются).
+- **Обработка без LLM:** ignore-лист тем, спам, технические уведомления, regex-парсер шаблона «Запрос отправки обследования по email» (включая детерминированный дедуп по ЭМК + исследованию), классификатор сходства ≥70%.
+- **LLM (Ollama):** классификация остальных обращений по таксономии, ярлык проблемы, `exam_name`, уточняющие вопросы и итоговый ответ оператора; дедупликация по ЭМК + сверка текстов через LLM; построение таксономии с нуля.
+- **Запись в Zammad:** обновление `type`, `root_cause`, `root_cause_subitem` (без перезаписи ручных правок оператора) и тегов «Вопрос по цифровым продуктам», «Технические сообщения», `spam`, `Дубликат`. По умолчанию выключено (`ZAMMADAI_WRITE_ENABLED=false` и `enabled=false` в запросе).
+- **Мониторинг:** детектор всплесков общего потока и технических писем с антифлудом и отправкой алертов в Bitrix24.
+- **Защита от параллельных запусков:** PostgreSQL advisory lock (`app/zammad_ai/lock.py`) — при повторном вызове занятой стадии возвращается `HTTP 429`.
+
+**Endpoints (вызываются из Airflow HttpOperator):**
+
+| Метод | Описание | Основные параметры тела |
+|---|---|---|
+| `POST /zammad-ai/extract` | Выгрузка тикетов и статей | `start_date`, `end_date` |
+| `POST /zammad-ai/process` | Парсинг, дедуп, правила и LLM-классификация | `limit` (0 = без лимита), `dry_run`, `llm_delay`, `ignore_subjects`, `since_date` |
+| `POST /zammad-ai/sync-zammad` | Запись полей и тегов в Zammad | `limit`, `enabled` (дефолт `false`) |
+| `POST /zammad-ai/monitor` | Проверка аномалий и алерты | `alerts_enabled`, `bitrix_base_url, bitrix_token`, `bitrix_chat_id`, `send_test` |
+| `POST /zammad-ai/taxonomy/build` | Построение таксономии с нуля | query: `sample_size` (дефолт 120) |
+| `GET /zammad-ai/status` | Статистика по обработанным тикетам | — |
+
+Авторизация: OAuth Яндекс.ID (`require_write`) или `Authorization: Bearer <ZAMMADAI_SERVICE_TOKEN>`.
+DAG: `zammad_ai_dag.py` в репозитории `dag/dag/zammad`.
+
+Пример вызова статуса:
+```bash
+TOKEN=$(grep '^ZAMMADAI_SERVICE_TOKEN=' .env | cut -d= -f2)
+curl -s -H "Authorization: Bearer $TOKEN" http://localhost:8000/zammad-ai/status
 ```
 
 ## API Documentation
-
-Interactive API documentation available at:
 
 - **Swagger UI:** http://localhost:8000/docs
 - **ReDoc:** http://localhost:8000/redoc
@@ -294,21 +317,26 @@ Interactive API documentation available at:
 
 ## Development
 
-### Syntax check
+### Тесты
+```bash
+.venv/bin/python -m pytest tests/ -q
+```
+
+### Проверка синтаксиса
 ```bash
 poetry run python -m py_compile app/**/*.py
 ```
 
-### Load configuration
+### Просмотр конфигурации
 ```bash
 poetry run python -c "from app.config.settings import settings; print(settings)"
 ```
 
-## Запуск 
+## Запуск
+
 ### Локально
 
 1. Установите Poetry и зависимости:
-
 ```bash
 pip install poetry
 poetry install
@@ -316,8 +344,18 @@ cp .env.example .env # Отредактируйте .env под свои клю�
 poetry run uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-### Локально в docker:
+### Локально в Docker
 
 ```bash
 docker compose -f docker-compose.local.yml up -d --build
 ```
+
+### Локальный стенд с тестовым DWH (PostgreSQL на порту 5434)
+
+`docker-compose.dwh-local.yml` подключает приложение к локальному контейнеру `dwh_local_postgres` (`localhost:5434`, БД `dwh`), не затрагивая боевой DWH:
+
+```bash
+docker compose -f docker-compose.local.yml -f docker-compose.dwh-local.yml up -d --build
+```
+
+Приложение будет доступно на `http://localhost:8001`.

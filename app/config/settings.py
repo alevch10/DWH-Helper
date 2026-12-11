@@ -1,7 +1,7 @@
 from typing import Optional
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class DBSettings(BaseModel):
@@ -92,6 +92,67 @@ class LoggingSettings(BaseModel):
     format: str = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 
 
+class ZammadSettings(BaseModel):
+    """Zammad API connection settings."""
+
+    base_url: str
+    api_token: str
+    verify_ssl: bool = False
+
+
+class OllamaSettings(BaseModel):
+    """Ollama LLM settings."""
+
+    base_url: str
+    model: str = "qwen3.8:27b"
+    delay: float = 15.0
+    concurrency: int = 2
+    timeout: int = 600
+    num_ctx: int = 16384
+    max_conv_chars: int = 8000
+
+    @field_validator("delay", mode="before")
+    @classmethod
+    def default_delay(cls, v):
+        if v is None or v == "":
+            return 15.0
+        return v
+
+
+class ZammadAISettings(BaseModel):
+    """Zammad AI classification pipeline settings."""
+
+    enabled: bool = False
+    service_token: str = ""
+    schema_name: str = "zammad_ai"
+    dedup_window_days: int = 1
+    classify_since_date: str = "2026-07-01"
+    batch_limit: int = 0
+    ignore_subjects: str = "Undelivered Mail.*,Недоставленное сообщение,mailer-daemon,Delivery Status Notification,Your mailbox is almost full,Запрос отправки обследования по email,Запрос отправки анализа по email,Запрос отправки заключения врача по email,Обратная связь по функционалу FAQ.*"
+    spam_subjects: str = ""
+    review_every: int = 200
+
+    write_enabled: bool = False
+    digital_products_tag: str = "Вопрос по цифровым продуктам"
+    tech_messages_tag: str = "Технические сообщения"
+    spam_tag: str = "spam"
+    duplicate_tag: str = "Дубликат"
+
+
+class BitrixSettings(BaseModel):
+    """Bitrix24 alerts settings."""
+
+    alerts_enabled: bool = False
+    base_url: str = "https://tasks.avaclinic.ru"
+    token: str = ""
+    user_id: str = ""
+    chat_id: str = ""
+    spike_ratio: float = 2.0
+    spike_min_count: int = 15
+    window_hours: int = 3
+    cooldown_hours: int = 6
+
+
 class AmplitudeSettings(BaseModel):
     """Amplitude API credentials for web and mobile sources."""
 
@@ -131,6 +192,10 @@ class Settings(BaseSettings):
     amplitude: AmplitudeSettings
     yandex: YandexOAuthSettings
     etl: ETLSettings
+    zammad: ZammadSettings = Field(default_factory=ZammadSettings)
+    ollama: OllamaSettings = Field(default_factory=OllamaSettings)
+    zammadai: ZammadAISettings = Field(default_factory=ZammadAISettings)
+    bitrix: BitrixSettings = Field(default_factory=BitrixSettings)
     read_access: str = Field(validation_alias="AUTH_READ_ACCESS")
     write_access: str = Field(validation_alias="AUTH_WRITE_ACCESS")
     params_to_remove: str = Field(validation_alias="ETL_QUERY_PARAMS_TO_REMOVE")

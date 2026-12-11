@@ -97,17 +97,20 @@ def convert_type(
                         logger.debug("Fixed double-escaped JSON string")
                         return fixed
                     except json.JSONDecodeError:
-                        logger.warning("Could not parse JSON even after fixing double escapes: %s", value[:200])
+                        logger.warning(
+                            "Could not parse JSON even after fixing double escapes: %s",
+                            value[:200],
+                        )
                         return fixed
             else:
-                return str(value)           
+                return str(value)
         elif target_type == "array":
             if not isinstance(value, list):
                 return [value]
             return value
         elif target_type == "inet":
             cleaned = str(value).strip()
-            if cleaned.startswith('[') and cleaned.endswith(']'):
+            if cleaned.startswith("[") and cleaned.endswith("]"):
                 cleaned = cleaned[1:-1]
             ip = ipaddress.ip_address(cleaned)
             return str(ip) + "/32" if ip.version == 4 else str(ip)

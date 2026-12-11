@@ -1,0 +1,10 @@
+services:
+  app:
+    environment:
+      DB_HOST: host.docker.internal
+      DB_PORT: 5434
+      DB_NAME: dwh
+      DB_USER: dwh
+      DB_PASSWORD: dwh
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

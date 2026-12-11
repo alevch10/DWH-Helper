@@ -1,0 +1,152 @@
+"""Детерминированные правила: ignore-лист, спам, техсообщения, сходство ≥70%."""
+
+import difflib
+import re
+from typing import Iterable
+
+from app.config.settings import settings
+
+TECH_SUBJECT_RE = re.compile(
+    r"undelivered mail|недоставленное сообщение|недоставлено|undeliverable|"
+    r"delivery status notification|mailer[\s._-]?daemon|returned to sender|"
+    r"mailbox is almost full",
+    re.IGNORECASE,
+)
+
+DEFAULT_SPAM_RE = re.compile(
+    r"предлагаем\s+сотрудничество|коммерческое\s+предложение|бронирование\s+пут[её]вок|"
+    r"рекламная\s+рассылка|seo[\s-]?продвижение|раскрутка\s+сайта|"
+    r"купить\s+базу\s+контактов|unsubscribe|отписаться\s+от\s+рассылки",
+    re.IGNORECASE,
+)
+
+DIGITAL_PRODUCTS_RE = re.compile(
+    r"личн(?:ый|ого|ом)\s+кабинет|\bлк\b|приложени|мобильн|ios|android|"
+    r"авториз|войти|парол|регистрац|сайт|онлайн[\s-]?оплат|электронн(?:ый|ого)\s+чек",
+    re.IGNORECASE,
+)
+
+
+EXAM_REQUEST_TITLE_RE = re.compile(
+    r"^Запрос отправки (?:обследования|анализа) по email$", re.I
+)
+
+EXAM_REQUEST_RE = re.compile(
+    r"Прошу выслать обследование\s*\"(?P<exam>[^\"]+)\"\s*"
+    r"от\s*\"(?P<exam_date>[^\"]+)\"\s*"
+    r"выполненн\w*\s+для\s*\"(?P<patient>[^\"]+)\".*?ID\s*\"(?P<emk>[0-9a-fA-F-]{8,36})\"",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def parse_exam_request(title: str, customer_messages: list[str]) -> dict | None:
+    """Детерминированный парсер шаблона «Запрос отправки обследования по email».
+
+    Срабатывает только если тикет состоит из одного типового сообщения формы —
+    в этом случае LLM не нужна вовсе.
+    """
+    if not EXAM_REQUEST_TITLE_RE.match((title or "").strip()):
+        return None
+    if len(customer_messages) != 1:
+        return None
+    m = EXAM_REQUEST_RE.search(customer_messages[0])
+    if not m:
+        return None
+    return {k: v.strip() for k, v in m.groupdict().items()}
+
+
+def _split_patterns(raw: str) -> list[str]:
+    return [p.strip() for p in (raw or "").split(",") if p.strip()]
+
+
+def matches_any(text: str, patterns: Iterable[str]) -> bool:
+    for p in patterns:
+        if not p:
+            continue
+        try:
+            if re.search(p, text or "", re.IGNORECASE):
+                return True
+        except re.error:
+            if p.lower() in (text or "").lower():
+                return True
+    return False
+
+
+def is_ignored_subject(title: str) -> bool:
+    return matches_any(title, _split_patterns(settings.zammadai.ignore_subjects))
+
+
+def is_tech_message(title: str, body: str = "") -> bool:
+    if TECH_SUBJECT_RE.search(title or ""):
+        return True
+    sample = (body or "")[:600]
+    return bool(
+        re.search(
+            r"mailer-daemon|postmaster@|message could not be delivered", sample, re.I
+        )
+    )
+
+
+def is_spam_message(title: str, body: str = "") -> bool:
+    if matches_any(title, _split_patterns(settings.zammadai.spam_subjects)):
+        return True
+    # Не считаем спамом вопросы пациентов об акциях клиники
+    if "?" in (body or "") or "?" in (title or ""):
+        return False
+    return bool(DEFAULT_SPAM_RE.search(f"{title}\n{body}"))
+
+
+def is_digital_product(title: str, body: str = "") -> bool:
+    sample = f"{title}\n{(body or '')[:1500]}"
+    if re.search(r"электронн(?:ый|ого)\s+больничн|ЭЛН|Госуслуг", sample, re.I):
+        # ЭЛН/Госуслуги — отдельный контур, не цифровые продукты клиники
+        return False
+    return bool(DIGITAL_PRODUCTS_RE.search(sample))
+
+
+def normalize_text(text: str) -> str:
+    """Убирает шапку, ФИО, даты, номера и пунктуацию для сравнения шаблонов."""
+    lines = []
+    for line in (text or "").split("\n"):
+        if re.match(
+            r"^\s*(ФИО|ЭМК|Город|Телефон|Почта|Email|Версия приложения|"
+            r"Дата рождения|Дата обращения|Разрешаю)\s*:",
+            line,
+            re.I,
+        ):
+            continue
+        lines.append(line)
+    cleaned = " ".join(lines).lower()
+    cleaned = re.sub(r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b", " ", cleaned)
+    cleaned = re.sub(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b", " ", cleaned)
+    cleaned = re.sub(r"\b\d[\d\s()-]{6,}\d\b", " ", cleaned)
+    cleaned = re.sub(r"[^a-zа-яё ]+", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+class TemplateMatcher:
+    """Сравнение нормализованного текста с библиотекой шаблонов (порог 70%)."""
+
+    def __init__(self, threshold: float = 0.70) -> None:
+        self.threshold = threshold
+        self.templates: list[tuple[str, str, str]] = []  # (norm_text, category, tag)
+
+    def add_template(self, raw_text: str, category: str, tag: str = "") -> None:
+        norm = normalize_text(raw_text)
+        if len(norm.split()) >= 4:
+            self.templates.append((norm, category, tag))
+
+    def match(self, text: str) -> tuple[str, str, float] | None:
+        norm = normalize_text(text)
+        if len(norm.split()) < 4:
+            return None
+        best: tuple[str, str, float] | None = None
+        for tpl_norm, category, tag in self.templates:
+            if abs(len(tpl_norm) - len(norm)) / max(len(tpl_norm), len(norm), 1) > 0.35:
+                continue
+            ratio = difflib.SequenceMatcher(
+                None, norm, tpl_norm, autojunk=False
+            ).ratio()
+            if ratio >= self.threshold and (best is None or ratio > best[2]):
+                best = (category, tag, ratio)
+        return best

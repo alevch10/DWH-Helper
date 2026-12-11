@@ -1,0 +1,260 @@
+"""Unit-тесты модуля Zammad AI (без обращений к внешним API и БД)."""
+
+from datetime import datetime, timezone
+
+from app.config.settings import OllamaSettings
+from app.zammad_ai.rules import (
+    TemplateMatcher,
+    is_digital_product,
+    is_ignored_subject,
+    is_spam_message,
+    is_tech_message,
+    normalize_text,
+)
+from app.zammad_ai.text_utils import (
+    build_conversation,
+    compute_lifecycle,
+    html_to_text,
+    is_thanks_message,
+    parse_header,
+)
+
+
+def _art(sender, body, minute, internal=False):
+    return {
+        "sender": sender,
+        "internal": internal,
+        "body_text": body,
+        "created_at": datetime(2026, 12, 1, 10, minute, tzinfo=timezone.utc),
+    }
+
+
+def test_llm_delay_default_is_15_seconds():
+    cfg = OllamaSettings(base_url="http://localhost:11434")
+    assert cfg.delay == 15.0
+    assert OllamaSettings(base_url="http://localhost:11434", delay="").delay == 15.0
+    assert OllamaSettings(base_url="http://localhost:11434", delay=30).delay == 30.0
+
+
+def test_parse_header_extracts_all_fields():
+    body = (
+        "ФИО: Бурдина Елена Юрьевна\n"
+        "ЭМК: b5550be6-0e07-445f-bdb9-48c858440d1e\n"
+        "Город: Санкт-Петербург\n"
+        "Телефон: 89219310537\n"
+        "Почта: lenburdina@yandex.ru\n"
+        "Версия приложения: 2.44.0 (ANDROID)\n"
+        "Комментарий: Здравствуйте!"
+    )
+    h = parse_header(body)
+    assert h["patient_fio"] == "Бурдина Елена Юрьевна"
+    assert h["emk"] == "b5550be6-0e07-445f-bdb9-48c858440d1e"
+    assert h["city"] == "Санкт-Петербург"
+    assert h["phone"] == "79219310537"
+    assert h["email"] == "lenburdina@yandex.ru"
+    assert h["app_version"] == "2.44.0 (ANDROID)"
+
+
+def test_parse_header_web_and_email_alias():
+    h = parse_header(
+        "ФИО: Иванов Иван Иванович\nEmail: i.ivanov@mail.ru\nВерсия приложения: Веб"
+    )
+    assert h["email"] == "i.ivanov@mail.ru"
+    assert h["app_version"] == "Веб"
+
+
+def test_html_to_text_strips_tags_and_quotes():
+    html = "<p>Добрый день</p><script>alert(1)</script><p>Не открывается анализ</p><p>От: support</p><p>цитата</p>"
+    text = html_to_text(html)
+    assert "alert" not in text
+    assert "Не открывается анализ" in text
+    assert "цитата" not in text
+
+
+def test_lifecycle_without_questions_is_fcr():
+    arts = [
+        _art("Customer", "Пришлите результат анализа на почту", 0),
+        _art("Agent", "Здравствуйте! Направляем результат во вложении.", 5),
+    ]
+    m = compute_lifecycle(arts)
+    assert m["first_agent_response_at"] == datetime(
+        2026, 12, 1, 10, 5, tzinfo=timezone.utc
+    )
+    assert m["first_question_at"] is None
+    assert m["first_contact_resolution"] is True
+
+
+def test_lifecycle_thanks_reply_does_not_reopen_fcr():
+    arts = [
+        _art("Customer", "Где мой результат?", 0),
+        _art("Agent", "Уточните, пожалуйста, дату исследования?", 5),
+        _art("Customer", "Спасибо! Всё нашёл, результат был в личном кабинете.", 8),
+    ]
+    m = compute_lifecycle(arts)
+    assert m["first_question_at"] == datetime(2026, 12, 1, 10, 5, tzinfo=timezone.utc)
+    assert m["customer_reply_to_question_at"] == datetime(
+        2026, 12, 1, 10, 8, tzinfo=timezone.utc
+    )
+    assert m["first_contact_resolution"] is True
+    assert is_thanks_message("Спасибо!")
+
+
+def test_lifecycle_substantive_reply_is_not_fcr():
+    arts = [
+        _art("Customer", "Где мой результат?", 0),
+        _art("Agent", "Уточните, пожалуйста, дату исследования?", 5),
+        _art("Customer", "Сдала 14 ноября, направление 12345", 8),
+    ]
+    m = compute_lifecycle(arts)
+    assert m["first_contact_resolution"] is False
+
+
+def test_lifecycle_rhetorical_question_ignored():
+    arts = [
+        _art("Customer", "Как записаться?", 0),
+        _art("Agent", "Запись доступна в приложении. Остались ли у вас вопросы?", 5),
+    ]
+    m = compute_lifecycle(arts)
+    assert m["first_question_at"] is None
+    assert m["first_contact_resolution"] is True
+
+
+def test_rules_tech_spam_digital_products():
+    assert is_tech_message("Undelivered Mail Returned to Sender")
+    assert is_tech_message("Недоставленное сообщение")
+    assert is_spam_message(
+        "Коммерческое предложение", "Предлагаем сотрудничество по SEO-продвижению"
+    )
+    assert not is_spam_message(
+        "Вопрос по акции", "Подскажите, есть ли акция для пациентов?"
+    )
+    assert is_digital_product("Не могу войти в личный кабинет", "Ошибка при входе в ЛК")
+    assert not is_digital_product(
+        "ЭЛН не отображается на Госуслугах", "Больничный лист"
+    )
+    assert is_ignored_subject("Undelivered Mail Returned to Sender")
+
+
+def test_template_matcher_threshold_70_percent():
+    matcher = TemplateMatcher(threshold=0.70)
+    matcher.add_template(
+        "Здравствуйте! Прошу прислать результаты анализа лапино от пятого ноября на мою почту",
+        "Доставка результатов",
+    )
+    hit = matcher.match(
+        "ФИО: Сидорова Анна\nДата: 06.12.2026\nЗдравствуйте! Прошу прислать результаты анализа лапино от 05.11.2026 на мою почту"
+    )
+    assert hit is not None
+    assert hit[0] == "Доставка результатов"
+    assert hit[2] >= 0.70
+
+    miss = matcher.match(
+        "Прошу проверить списание денежных средств по полису ДМС за операцию"
+    )
+    assert miss is None
+    assert "фио" not in normalize_text("ФИО: Иванов\nТекст")
+
+
+def test_auto_reply_ignored_and_external_warning_stripped():
+    from app.zammad_ai.text_utils import is_auto_reply, strip_external_warning
+
+    auto = (
+        "Здравствуйте!\nБлагодарим вас за обращение!\nЭто автоматический ответ, "
+        "чтобы вы знали, что мы получили ваше письмо."
+    )
+    assert is_auto_reply(auto)
+    arts = [
+        _art("Customer", "Где результат?", 0),
+        _art("Agent", auto, 2),
+        _art("Agent", "Здравствуйте! Отправляем результат.", 10),
+    ]
+    m = compute_lifecycle(arts)
+    assert m["first_agent_response_at"] == datetime(
+        2026, 12, 1, 10, 10, tzinfo=timezone.utc
+    )
+    conv = build_conversation(arts, 4000)
+    assert "автоматический ответ" not in conv
+
+    warn = (
+        "ВНИМАНИЕ! Письмо было отправлено внешним отправителем. Не переходите по "
+        "ссылкам и не открывайте вложения, пока не убедитесь, что это безопасно.\n"
+        "Подробное описание ситуации."
+    )
+    assert strip_external_warning(warn) == "Подробное описание ситуации."
+
+
+def test_parse_exam_request_template_skips_llm():
+    from app.zammad_ai.rules import parse_exam_request
+
+    body = (
+        "ФИО: Гордеева Екатерина Федоровна\n"
+        "Дата рождения: 12/01/2001\n"
+        "Email: vvgorzzvi@gmail.com\n"
+        'Текст обращения: Прошу выслать обследование "Биопсия при эндоскопии" от "01/12/2026" '
+        'выполненное для "Гордеева Екатерина Федоровна" (дата рождения "12/01/2001"), '
+        'город "Санкт-Петербург", ID "34a07f83-139d-429f-8648-de36de2e84d1"'
+    )
+    res = parse_exam_request("Запрос отправки обследования по email", [body])
+    assert res is not None
+    assert res["exam"] == "Биопсия при эндоскопии"
+    assert res["exam_date"] == "01/12/2026"
+    assert res["emk"] == "34a07f83-139d-429f-8648-de36de2e84d1"
+
+    # Если пациент дописал второе сообщение — уходит в LLM
+    assert (
+        parse_exam_request(
+            "Запрос отправки обследования по email", [body, "А ещё вопрос"]
+        )
+        is None
+    )
+    # Если тема другая — не трогаем
+    assert parse_exam_request("Проблема со входом", [body]) is None
+
+
+def test_pipeline_lock_returns_429_when_busy(monkeypatch):
+    from fastapi import HTTPException
+    import pytest
+    from app.zammad_ai import lock
+
+    class FakeCursor:
+        def __init__(self, acquired):
+            self.acquired = acquired
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def execute(self, *a):
+            pass
+
+        def fetchone(self):
+            return {"acquired": self.acquired}
+
+    class FakeConn:
+        def __init__(self, acquired):
+            self.acquired = acquired
+
+        def cursor(self):
+            return FakeCursor(self.acquired)
+
+    class FakeRepo:
+        def __init__(self, acquired):
+            self.conn = FakeConn(acquired)
+
+        def get_raw_connection(self):
+            return self.conn
+
+        def rollback(self, conn):
+            pass
+
+    monkeypatch.setattr(lock, "get_repository", lambda: FakeRepo(False))
+    with pytest.raises(HTTPException) as exc:
+        with lock.pipeline_lock("process"):
+            pass
+    assert exc.value.status_code == 429
+
+    monkeypatch.setattr(lock, "get_repository", lambda: FakeRepo(True))
+    with lock.pipeline_lock("process"):
+        pass

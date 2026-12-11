@@ -1,0 +1,802 @@
+"""Оркестрация пайплайна AI-классификации обращений Zammad."""
+
+import json
+from datetime import date, datetime, timedelta, timezone
+
+from psycopg2.extras import Json
+
+from app.config.settings import settings
+from app.config.logger import get_logger
+from app.zammad_ai.db import execute, get_meta, q, set_meta, taxonomy_version
+from app.bitrix.client import send_notification
+from app.ollama.client import OllamaClient
+from app.zammad_ai.rules import (
+    TemplateMatcher,
+    is_digital_product,
+    is_ignored_subject,
+    is_spam_message,
+    is_tech_message,
+    parse_exam_request,
+)
+from app.zammad_ai.text_utils import (
+    build_conversation,
+    compute_lifecycle,
+    html_to_text,
+    is_auto_reply,
+    parse_header,
+    strip_external_warning,
+)
+from app.zammad_ai.zammad import ZammadClient
+
+logger = get_logger(__name__)
+
+CLASSIFY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "category_id": {"type": ["integer", "null"]},
+        "subcategory_id": {"type": ["integer", "null"]},
+        "new_category": {
+            "type": ["object", "null"],
+            "properties": {
+                "name": {"type": "string"},
+                "description": {"type": "string"},
+            },
+            "required": ["name", "description"],
+        },
+        "problem": {"type": "string"},
+        "issue_summary": {"type": "string"},
+        "exam_name": {"type": ["string", "null"]},
+        "clarifying_questions": {"type": "array", "items": {"type": "string"}},
+        "operator_answer_summary": {"type": "string"},
+        "resolved": {"type": "boolean"},
+    },
+    "required": [
+        "category_id",
+        "subcategory_id",
+        "new_category",
+        "problem",
+        "issue_summary",
+        "exam_name",
+        "clarifying_questions",
+        "operator_answer_summary",
+        "resolved",
+    ],
+}
+
+DEDUP_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "is_same_request": {"type": "boolean"},
+        "reason": {"type": "string"},
+    },
+    "required": ["is_same_request", "reason"],
+}
+
+NO_QUESTIONS_PREFIXES = (
+    "отсутств",
+    "нет уточняющих",
+    "в переписке",
+    "в предоставленной переписке",
+    "уточняющие вопросы отсутствуют",
+    "оператор не задавал",
+    "без уточняющих",
+)
+
+
+def _name(value):
+    return value.get("name") if isinstance(value, dict) else value
+
+
+def _parse_ts(value) -> datetime | None:
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+def _get_articles(ticket_id: int) -> list[dict]:
+    return execute(
+        f"SELECT sender, internal, body_text, created_at FROM {q('ticket_articles')} "
+        "WHERE ticket_id = %s ORDER BY created_at",
+        (ticket_id,),
+    )
+
+
+def extract_incremental(
+    start_date: date | None = None, end_date: date | None = None
+) -> dict:
+    today = datetime.now(timezone.utc).date()
+    if end_date is None:
+        end_date = today
+    if start_date is None:
+        last = get_meta("last_extract_date")
+        start_date = date.fromisoformat(last) if last else end_date - timedelta(days=1)
+        start_date = min(start_date, end_date - timedelta(days=1))
+
+    client = ZammadClient()
+    tickets = client.search_tickets_range(start_date, end_date, field="updated_at")
+    new_count = 0
+    fetched_articles = 0
+
+    for t in tickets:
+        title = t.get("title") or ""
+        is_spam = is_spam_message(title)
+        is_tech = is_tech_message(title)
+        existing = execute(f"SELECT id FROM {q('tickets')} WHERE id = %s", (t["id"],))
+        if not existing:
+            new_count += 1
+        customer = t.get("customer")
+        customer_name = (
+            " ".join(
+                filter(None, [customer.get("firstname"), customer.get("lastname")])
+            )
+            if isinstance(customer, dict)
+            else None
+        )
+        execute(
+            f"""INSERT INTO {q("tickets")}
+                (id, number, title, created_at, updated_at, state, priority,
+                 group_name, customer_name, is_spam, is_tech, raw)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (id) DO UPDATE SET
+                    updated_at = EXCLUDED.updated_at,
+                    state = EXCLUDED.state,
+                    priority = EXCLUDED.priority,
+                    group_name = EXCLUDED.group_name,
+                    title = EXCLUDED.title,
+                    articles_fetched = CASE
+                        WHEN {q("tickets")}.updated_at IS DISTINCT FROM EXCLUDED.updated_at
+                        THEN FALSE ELSE {q("tickets")}.articles_fetched
+                    END""",
+            (
+                t["id"],
+                t.get("number"),
+                title,
+                _parse_ts(t.get("created_at")),
+                _parse_ts(t.get("updated_at")),
+                _name(t.get("state")),
+                _name(t.get("priority")),
+                _name(t.get("group")),
+                customer_name,
+                is_spam,
+                is_tech,
+                Json(t),
+            ),
+        )
+
+    pending = execute(
+        f"SELECT id FROM {q('tickets')} WHERE NOT articles_fetched ORDER BY id LIMIT 1000"
+    )
+    for row in pending:
+        tid = row["id"]
+        try:
+            arts = client.articles_by_ticket(tid)
+        except Exception as e:
+            logger.error("Статьи тикета %s не выгружены: %s", tid, e)
+            continue
+        cleaned = []
+        for a in arts:
+            body = html_to_text(a.get("body") or "")
+            cleaned.append(
+                {
+                    "sender": a.get("sender"),
+                    "internal": a.get("internal", False),
+                    "content_type": a.get("content_type"),
+                    "body_text": body,
+                    "created_at": _parse_ts(a.get("created_at")),
+                }
+            )
+            execute(
+                f"""INSERT INTO {q("ticket_articles")}
+                    (id, ticket_id, sender, internal, content_type, body_text, created_at)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT (id) DO UPDATE SET body_text = EXCLUDED.body_text""",
+                (
+                    a["id"],
+                    tid,
+                    a.get("sender"),
+                    a.get("internal", False),
+                    a.get("content_type"),
+                    body,
+                    _parse_ts(a.get("created_at")),
+                ),
+            )
+        first_customer = next(
+            (a["body_text"] for a in cleaned if a["sender"] == "Customer"), ""
+        )
+        header = parse_header(first_customer)
+        lifecycle = compute_lifecycle(cleaned)
+        execute(
+            f"""UPDATE {q("tickets")} SET
+                articles_fetched = TRUE,
+                app_version = COALESCE(%s, app_version),
+                patient_fio = COALESCE(%s, patient_fio),
+                emk = COALESCE(%s, emk),
+                city = COALESCE(%s, city),
+                phone = COALESCE(%s, phone),
+                email = COALESCE(%s, email),
+                first_agent_response_at = %s,
+                first_question_at = %s,
+                customer_reply_to_question_at = %s,
+                first_contact_resolution = COALESCE(first_contact_resolution, %s)
+                WHERE id = %s""",
+            (
+                header.get("app_version"),
+                header.get("patient_fio"),
+                header.get("emk"),
+                header.get("city"),
+                header.get("phone"),
+                header.get("email"),
+                lifecycle["first_agent_response_at"],
+                lifecycle["first_question_at"],
+                lifecycle["customer_reply_to_question_at"],
+                lifecycle["first_contact_resolution"],
+                tid,
+            ),
+        )
+        fetched_articles += 1
+
+    last_saved = get_meta("last_extract_date")
+    if not last_saved or end_date.isoformat() >= last_saved:
+        set_meta("last_extract_date", end_date.isoformat())
+    return {
+        "start_date": start_date,
+        "end_date": end_date,
+        "tickets_found": len(tickets),
+        "new_tickets": new_count,
+        "articles_fetched": fetched_articles,
+    }
+
+
+def _taxonomy_text() -> tuple[str, set[int], dict[int, int]]:
+    cats = execute(
+        f"SELECT id, name, description, parent_id FROM {q('categories')} "
+        "WHERE status = 'active' ORDER BY parent_id NULLS FIRST, id"
+    )
+    lines, valid_cats, sub_to_parent = [], set(), {}
+    for c in cats:
+        if c["parent_id"] is None:
+            valid_cats.add(c["id"])
+            lines.append(f"[{c['id']}] {c['name']} — {c['description'] or ''}")
+    for c in cats:
+        if c["parent_id"] is not None:
+            sub_to_parent[c["id"]] = c["parent_id"]
+            lines.append(f"  [{c['id']}] {c['name']} — {c['description'] or ''}")
+    return "\n".join(lines), valid_cats, sub_to_parent
+
+
+def _save_classification(
+    tid: int,
+    res: dict,
+    valid_cats: set,
+    sub_to_parent: dict,
+    version: int,
+    handled_by: str,
+) -> None:
+    cat_id = res.get("category_id")
+    sub_id = res.get("subcategory_id")
+    if cat_id in sub_to_parent:
+        cat_id, sub_id = sub_to_parent[cat_id], cat_id
+    if cat_id not in valid_cats:
+        cat_id = None
+    proposed = res.get("new_category") if cat_id is None else None
+    if cat_id is None and not proposed:
+        proposed = {
+            "name": "Прочее (требует разметки)",
+            "description": (res.get("issue_summary") or "")[:300],
+        }
+
+    questions = [
+        q
+        for q in (res.get("clarifying_questions") or [])
+        if q.strip() and not q.strip().lower().startswith(NO_QUESTIONS_PREFIXES)
+    ]
+    title_row = execute(f"SELECT title FROM {q('tickets')} WHERE id = %s", (tid,))
+    ticket_title = title_row[0]["title"] if title_row else ""
+    lifecycle = compute_lifecycle(
+        _get_articles(tid), has_clarifying_questions=bool(questions)
+    )
+
+    execute(
+        f"""INSERT INTO {q("classifications")}
+            (ticket_id, category_id, subcategory_id, category_source, problem,
+             issue_summary, exam_name, clarifying_questions, operator_answer_summary,
+             resolved, proposed_new, taxonomy_version, handled_by, status, attempts)
+            VALUES (%s,%s,%s,'ai',%s,%s,%s,%s,%s,%s,%s,%s,%s,'done',0)
+            ON CONFLICT (ticket_id) DO UPDATE SET
+                category_id = EXCLUDED.category_id,
+                subcategory_id = EXCLUDED.subcategory_id,
+                category_source = 'ai',
+                problem = EXCLUDED.problem,
+                issue_summary = EXCLUDED.issue_summary,
+                exam_name = EXCLUDED.exam_name,
+                clarifying_questions = EXCLUDED.clarifying_questions,
+                operator_answer_summary = EXCLUDED.operator_answer_summary,
+                resolved = EXCLUDED.resolved,
+                proposed_new = EXCLUDED.proposed_new,
+                taxonomy_version = EXCLUDED.taxonomy_version,
+                handled_by = EXCLUDED.handled_by,
+                status = 'done',
+                error = NULL,
+                processed_at = now()""",
+        (
+            tid,
+            cat_id,
+            sub_id,
+            res.get("problem"),
+            res.get("issue_summary"),
+            res.get("exam_name"),
+            Json(questions),
+            res.get("operator_answer_summary"),
+            res.get("resolved"),
+            Json(proposed),
+            version,
+            handled_by,
+        ),
+    )
+    execute(
+        f"""UPDATE {q("tickets")} SET
+            is_digital_product = %s,
+            first_agent_response_at = COALESCE(%s, first_agent_response_at),
+            customer_reply_to_question_at = %s,
+            first_contact_resolution = %s
+            WHERE id = %s""",
+        (
+            is_digital_product(ticket_title or "", res.get("issue_summary") or ""),
+            lifecycle["first_agent_response_at"],
+            lifecycle["customer_reply_to_question_at"],
+            lifecycle["first_contact_resolution"],
+            tid,
+        ),
+    )
+
+
+def _check_duplicate(
+    client: OllamaClient, ticket: dict, articles: list[dict]
+) -> int | None:
+    emk = ticket.get("emk")
+    if not emk:
+        return None
+    days = settings.zammadai.dedup_window_days
+    candidates = execute(
+        f"""SELECT id, title, created_at FROM {q("tickets")}
+            WHERE emk = %s AND id <> %s AND NOT is_spam
+              AND created_at BETWEEN %s - INTERVAL '{int(days)} days' AND %s
+            ORDER BY created_at LIMIT 3""",
+        (emk, ticket["id"], ticket["created_at"], ticket["created_at"]),
+    )
+    if not candidates:
+        return None
+    conv = build_conversation(articles, max_chars=2500)
+    for cand in candidates:
+        cand_arts = _get_articles(cand["id"])
+        cand_conv = build_conversation(cand_arts, max_chars=2500)
+        resp = client.chat(
+            system="Ты — аналитик поддержки медицинской клиники. Сравни два обращения "
+            "одного пациента (один ЭМК). Дубликат (is_same_request=true) — пациент "
+            "повторяет ТУ ЖЕ просьбу или жалобу без новых обстоятельств, даже если "
+            "второй текст короче или менее детален (например: «как связаться с "
+            "врачом Нечаевой Ольгой Сергеевной по назначению» и через 3 минуты "
+            "«просьба связаться с врачом Нечаева» — это дубликат).\n"
+            "НЕ дубликат (is_same_request=false), если:\n"
+            "- произошло новое событие или изменились обстоятельства (пациент "
+            "перенёс запись в другое отделение, снова пришёл к врачу, получил "
+            "новый звонок из клиники);\n"
+            "- второй запрос касается другой услуги, исследования или вопроса "
+            "(жалоба на противоречие в колл-центре vs прямой вопрос «могу ли я "
+            "пройти МРТ по ДМС?»);\n"
+            "- пациент спрашивает что-то принципиально новое по итогам диалога.\n"
+            "При сомнении выбирай false. Ответ — JSON.",
+            user=f"=== ПЕРВОЕ ({cand['created_at']}) ===\n{cand_conv}\n\n"
+            f"=== НОВОЕ ({ticket['created_at']}) ===\n{conv}",
+            schema=DEDUP_SCHEMA,
+        )
+        if resp.get("is_same_request"):
+            return cand["id"]
+    return None
+
+
+def _build_matcher() -> TemplateMatcher:
+    matcher = TemplateMatcher(threshold=0.70)
+    # Сравниваем переписки с переписками (первое сообщение клиента),
+    # а не с короткими issue_summary
+    rows = execute(
+        f"""SELECT a.body_text, c.name
+            FROM {q("classifications")} cl
+            JOIN {q("categories")} c ON c.id = cl.category_id
+            JOIN LATERAL (
+                SELECT body_text FROM {q("ticket_articles")} a
+                WHERE a.ticket_id = cl.ticket_id AND a.sender = 'Customer'
+                ORDER BY a.created_at LIMIT 1
+            ) a ON TRUE
+            WHERE cl.handled_by = 'llm'
+            ORDER BY cl.processed_at DESC LIMIT 150"""
+    )
+    for r in rows:
+        matcher.add_template(r["body_text"], r["name"])
+    return matcher
+
+
+def _find_results_category_id() -> int | None:
+    rows = execute(
+        f"""SELECT id FROM {q("categories")}
+            WHERE parent_id IS NULL AND status = 'active'
+              AND (name ILIKE '%результат%' OR name ILIKE '%обследовани%' OR name ILIKE '%заключени%')
+            ORDER BY id LIMIT 1"""
+    )
+    return rows[0]["id"] if rows else None
+
+
+def _check_exam_duplicate(
+    emk: str | None, exam_name: str, ticket_id: int, created_at
+) -> int | None:
+    """Детерминированный дубликат запроса результатов: тот же ЭМК + то же исследование."""
+    if not emk:
+        return None
+    days = settings.zammadai.dedup_window_days
+    rows = execute(
+        f"""SELECT t.id FROM {q("tickets")} t
+            JOIN {q("classifications")} cl ON cl.ticket_id = t.id
+            WHERE t.emk = %s AND t.id <> %s
+              AND lower(cl.exam_name) = lower(%s)
+              AND t.created_at BETWEEN %s - INTERVAL '{int(days)} days' AND %s
+            ORDER BY t.created_at LIMIT 1""",
+        (emk, ticket_id, exam_name, created_at, created_at),
+    )
+    return rows[0]["id"] if rows else None
+
+
+def process_batch(
+    limit: int = 50,
+    dry_run: bool = False,
+    llm_delay: float | None = None,
+    ignore_subjects: str | None = None,
+    since_date: date | None = None,
+) -> dict:
+    cfg = settings.zammadai.model_copy()
+    if llm_delay is not None:
+        cfg.delay = llm_delay
+    if ignore_subjects is not None:
+        cfg.ignore_subjects = ignore_subjects
+    tax_text, valid_cats, sub_to_parent = _taxonomy_text()
+    if not valid_cats:
+        raise RuntimeError("Таксономия в zammad_ai.categories пуста")
+
+    effective_since = since_date or (
+        date.fromisoformat(cfg.classify_since_date) if cfg.classify_since_date else None
+    )
+    date_filter = "AND t.created_at::date >= %s" if effective_since else ""
+    limit_clause = "LIMIT %s" if limit and limit > 0 else ""
+    params = []
+    if effective_since:
+        params.append(effective_since)
+    if limit and limit > 0:
+        params.append(limit)
+    rows = execute(
+        f"""SELECT t.* FROM {q("tickets")} t
+            LEFT JOIN {q("classifications")} cl ON cl.ticket_id = t.id
+            WHERE t.articles_fetched AND NOT t.is_spam AND NOT t.is_tech
+              AND (cl.ticket_id IS NULL OR (cl.status = 'error' AND cl.attempts < 3)
+                   OR t.updated_at > cl.processed_at)
+              {date_filter}
+            ORDER BY t.created_at DESC {limit_clause}""",
+        tuple(params),
+    )
+
+    client = OllamaClient(rate_limit_table=q("meta"))
+    matcher = _build_matcher()
+    version = taxonomy_version()
+    stats = {
+        "processed": 0,
+        "by_llm": 0,
+        "by_similarity": 0,
+        "duplicates": 0,
+        "errors": 0,
+        "dry_run": dry_run,
+    }
+
+    from app.zammad_ai.rules import matches_any, _split_patterns
+
+    for t in rows:
+        tid = t["id"]
+        articles = _get_articles(tid)
+        conv = build_conversation(articles, max_chars=settings.ollama.max_conv_chars)
+        if not conv:
+            continue
+
+        # Шаблон «Запрос отправки обследования по email» — полностью без LLM
+        cust_msgs = [
+            strip_external_warning(a["body_text"] or "").strip()
+            for a in articles
+            if a["sender"] == "Customer"
+            and not a.get("internal")
+            and not is_auto_reply(a.get("body_text") or "")
+        ]
+        exam_req = parse_exam_request(t["title"] or "", cust_msgs)
+        if exam_req:
+            stats["by_regex"] = stats.get("by_regex", 0) + 1
+            if not dry_run:
+                dup_of = _check_exam_duplicate(
+                    exam_req["emk"], exam_req["exam"], tid, t["created_at"]
+                )
+                if dup_of:
+                    execute(
+                        f"UPDATE {q('tickets')} SET is_duplicate = TRUE, duplicate_of = %s WHERE id = %s",
+                        (dup_of, tid),
+                    )
+                    stats["duplicates"] += 1
+                    continue
+                cat_id = _find_results_category_id() or next(iter(valid_cats))
+                _save_classification(
+                    tid,
+                    {
+                        "category_id": cat_id,
+                        "subcategory_id": None,
+                        "problem": f"Запрос результатов: {exam_req['exam']}",
+                        "issue_summary": f"Клиент просит направить результаты обследования "
+                        f"«{exam_req['exam']}» от {exam_req['exam_date']} на email",
+                        "exam_name": exam_req["exam"],
+                        "clarifying_questions": [],
+                        "operator_answer_summary": "",
+                        "resolved": False,
+                    },
+                    valid_cats,
+                    sub_to_parent,
+                    version,
+                    "regex",
+                )
+                execute(
+                    f"UPDATE {q('tickets')} SET is_digital_product = TRUE WHERE id = %s",
+                    (tid,),
+                )
+            continue
+
+        if matches_any(t["title"] or "", _split_patterns(cfg.ignore_subjects)):
+            stats["by_similarity"] += 1
+            if not dry_run:
+                _save_classification(
+                    tid,
+                    {
+                        "category_id": None,
+                        "subcategory_id": None,
+                        "problem": "Игнорируемое техническое письмо",
+                        "issue_summary": "Письмо из списка игнорируемых",
+                        "exam_name": None,
+                        "clarifying_questions": [],
+                        "operator_answer_summary": "",
+                        "resolved": True,
+                    },
+                    valid_cats,
+                    sub_to_parent,
+                    version,
+                    "rule",
+                )
+            continue
+
+        dup_of = _check_duplicate(client, t, articles) if not dry_run else None
+        if dup_of:
+            stats["duplicates"] += 1
+            if not dry_run:
+                execute(
+                    f"UPDATE {q('tickets')} SET is_duplicate = TRUE, duplicate_of = %s WHERE id = %s",
+                    (dup_of, tid),
+                )
+            continue
+
+        match = matcher.match(conv)
+        if match:
+            stats["by_similarity"] += 1
+            cat_name, _, _ = match
+            if not dry_run:
+                cat_id = next((cid for cid in valid_cats), None)
+                _save_classification(
+                    tid,
+                    {
+                        "category_id": cat_id,
+                        "subcategory_id": None,
+                        "problem": conv[:80],
+                        "issue_summary": conv[:250],
+                        "exam_name": None,
+                        "clarifying_questions": [],
+                        "operator_answer_summary": "",
+                        "resolved": True,
+                    },
+                    valid_cats,
+                    sub_to_parent,
+                    version,
+                    "similarity",
+                )
+            continue
+
+        if dry_run:
+            stats["by_llm"] += 1
+            continue
+
+        try:
+            res = client.chat(
+                system="Ты — аналитик поддержки медицинской клиники. Классифицируй обращение "
+                "по таксономии (category_id — верхнеуровневая категория). Дай ярлык "
+                "проблемы в формулировке клиента (problem), суть (issue_summary), "
+                "название исследования (exam_name или null), уточняющие вопросы "
+                "оператора, итоговый ответ и resolved.",
+                user=f"ТАКСОНОМИЯ:\n{tax_text}\n\nПЕРЕПИСКА:\n{conv}",
+                schema=CLASSIFY_SCHEMA,
+            )
+            _save_classification(tid, res, valid_cats, sub_to_parent, version, "llm")
+            stats["by_llm"] += 1
+        except Exception as e:
+            logger.error("Тикет %s: ошибка классификации: %s", tid, e)
+            execute(
+                f"""INSERT INTO {q("classifications")} (ticket_id, status, error, attempts)
+                    VALUES (%s, 'error', %s, 1)
+                    ON CONFLICT (ticket_id) DO UPDATE SET
+                        status = 'error', error = EXCLUDED.error,
+                        attempts = {q("classifications")}.attempts + 1""",
+                (tid, str(e)[:500]),
+            )
+            stats["errors"] += 1
+        stats["processed"] += 1
+
+    return stats
+
+
+def sync_to_zammad(limit: int = 100, enabled: bool | None = None) -> dict:
+    cfg = settings.zammadai.model_copy()
+    if enabled is not None:
+        cfg.write_enabled = enabled
+    write_allowed = cfg.write_enabled
+
+    rows = execute(
+        f"""SELECT t.id, t.is_digital_product, t.is_spam, t.is_tech, t.is_duplicate,
+                   t.raw, cl.category_id, c.zammad_type, c.zammad_root_cause,
+                   c.zammad_root_cause_subitem
+            FROM {q("tickets")} t
+            JOIN {q("classifications")} cl ON cl.ticket_id = t.id AND cl.status = 'done'
+            LEFT JOIN {q("categories")} c ON c.id = cl.category_id
+            WHERE t.zammad_synced_at IS NULL
+            ORDER BY t.id LIMIT %s""",
+        (limit,),
+    )
+
+    zc = ZammadClient() if write_allowed else None
+    updated = tags_added = errors = 0
+
+    for row in rows:
+        tid = row["id"]
+        raw = row["raw"] or {}
+        tags = []
+        if row["is_digital_product"]:
+            tags.append(cfg.digital_products_tag)
+        if row["is_spam"]:
+            tags.append(cfg.spam_tag)
+        if row["is_tech"]:
+            tags.append(cfg.tech_messages_tag)
+        if row["is_duplicate"]:
+            tags.append(cfg.duplicate_tag)
+
+        # Не перезаписываем поля, заданные оператором вручную
+        fields: dict = {}
+        if not raw.get("type") and row["zammad_type"]:
+            fields["type"] = row["zammad_type"]
+        if not raw.get("root_cause") and row["zammad_root_cause"]:
+            fields["root_cause"] = row["zammad_root_cause"]
+        if not raw.get("root_cause_subitem") and row["zammad_root_cause_subitem"]:
+            fields["root_cause_subitem"] = row["zammad_root_cause_subitem"]
+
+        if write_allowed and zc:
+            try:
+                if fields:
+                    zc.update_ticket_fields(tid, fields)
+                    updated += 1
+                for tag in tags:
+                    zc.add_tag(tid, tag)
+                    tags_added += 1
+            except Exception as e:
+                logger.error("Синхронизация тикета %s в Zammad: %s", tid, e)
+                errors += 1
+                continue
+        execute(
+            f"UPDATE {q('tickets')} SET zammad_synced_at = now() WHERE id = %s", (tid,)
+        )
+
+    return {
+        "eligible": len(rows),
+        "updated": updated if write_allowed else len(rows),
+        "tags_added": tags_added,
+        "dry_run": not write_allowed,
+        "errors": errors,
+    }
+
+
+def monitor(
+    alerts_enabled: bool | None = None,
+    bitrix_base_url: str | None = None,
+    bitrix_token: str | None = None,
+    bitrix_chat_id: str | None = None,
+    send_test: bool = False,
+) -> dict:
+    cfg = settings.zammadai.model_copy()
+    bcfg = settings.bitrix.model_copy()
+    if alerts_enabled is not None:
+        bcfg.alerts_enabled = alerts_enabled
+    if bitrix_base_url is not None:
+        bcfg.base_url = bitrix_base_url
+    if bitrix_token is not None:
+        bcfg.token = bitrix_token
+    if bitrix_chat_id is not None:
+        bcfg.chat_id = bitrix_chat_id
+    if send_test:
+        send_notification(
+            "✅ Zammad AI: тестовый алерт из Airflow/API — связь с Bitrix24 работает",
+            bcfg,
+        )
+    hours = cfg.window_hours
+    current = execute(
+        f"""SELECT count(*) FILTER (WHERE NOT is_spam AND NOT is_tech) AS total,
+                   count(*) FILTER (WHERE is_tech) AS tech
+            FROM {q("tickets")}
+            WHERE created_at >= now() - INTERVAL '{int(hours)} hours'"""
+    )[0]
+    baseline = (
+        execute(
+            f"""SELECT count(*)::float / (7 * {int(hours)}) AS avg_per_window
+            FROM {q("tickets")}
+            WHERE created_at BETWEEN now() - INTERVAL '7 days' AND now() - INTERVAL '{int(hours)} hours'
+              AND NOT is_spam AND NOT is_tech"""
+        )[0]["avg_per_window"]
+        or 0.0
+    )
+
+    total = current["total"]
+    tech = current["tech"]
+    alerts: list[str] = []
+    spike_ratio = total / baseline if baseline > 0 else 0.0
+
+    candidates: list[tuple[str, str]] = []
+    if total >= cfg.spike_min_count and spike_ratio >= cfg.spike_ratio:
+        candidates.append(
+            (
+                "spike_total",
+                f"⚠️ Аномалия Zammad: за {hours} ч {total} обращений "
+                f"(среднее за такой же интервал {baseline:.1f}, ×{spike_ratio:.1f})",
+            )
+        )
+    if tech >= max(5, cfg.spike_min_count // 2):
+        candidates.append(
+            (
+                "spike_tech",
+                f"⚠️ Zammad: за {hours} ч {tech} технических уведомлений (баунсов/ошибок почты)",
+            )
+        )
+
+    sent = 0
+    for key, message in candidates:
+        recent = execute(
+            f"""SELECT 1 FROM {q("alerts_log")} WHERE alert_key = %s
+                AND sent_at >= now() - INTERVAL '{int(cfg.cooldown_hours)} hours'""",
+            (key,),
+        )
+        if recent:
+            continue
+        if bcfg.alerts_enabled:
+            try:
+                send_notification(message, bcfg)
+            except Exception as e:
+                logger.error("Не удалось отправить алерт в Bitrix24: %s", e)
+                continue
+        execute(
+            f"INSERT INTO {q('alerts_log')} (alert_key, message) VALUES (%s, %s)",
+            (key, message),
+        )
+        alerts.append(message)
+        sent += 1
+
+    return {
+        "window_hours": hours,
+        "tickets_in_window": total,
+        "baseline_avg": round(baseline, 1),
+        "tech_in_window": tech,
+        "alerts_sent": sent,
+        "alerts": alerts,
+    }

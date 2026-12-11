@@ -1,0 +1,83 @@
+"""Pydantic-модели API модуля Zammad AI."""
+
+from datetime import date
+
+from pydantic import BaseModel, Field
+
+
+class ExtractRequest(BaseModel):
+    start_date: date | None = None
+    end_date: date | None = None
+
+
+class ExtractResponse(BaseModel):
+    start_date: date
+    end_date: date
+    tickets_found: int
+    new_tickets: int
+    articles_fetched: int
+
+
+class ProcessRequest(BaseModel):
+    limit: int = Field(0, ge=0, description="0 = без лимита")
+    dry_run: bool = False
+    llm_delay: float | None = Field(None, ge=0)
+    ignore_subjects: str | None = None
+    since_date: date | None = Field(
+        None, description="Обрабатывать тикеты не старше этой даты"
+    )
+
+
+class ProcessResponse(BaseModel):
+    processed: int
+    by_llm: int
+    by_similarity: int
+    by_regex: int = 0
+    duplicates: int
+    errors: int
+    dry_run: bool
+
+
+class SyncRequest(BaseModel):
+    limit: int = Field(100, ge=1, le=1000)
+    enabled: bool | None = Field(
+        None, description="Записывать категории/теги в Zammad (по умолчанию false)"
+    )
+    digital_products_tag: str | None = None
+    duplicate_tag: str | None = None
+
+
+class SyncResponse(BaseModel):
+    eligible: int
+    updated: int
+    tags_added: int
+    dry_run: bool
+    errors: int
+
+
+class MonitorRequest(BaseModel):
+    alerts_enabled: bool | None = None
+    bitrix_base_url: str | None = None
+    bitrix_token: str | None = None
+    bitrix_chat_id: str | None = None
+    send_test: bool = Field(False, description="Отправить тестовый алерт в Bitrix24")
+
+
+class MonitorResponse(BaseModel):
+    window_hours: int
+    tickets_in_window: int
+    baseline_avg: float
+    tech_in_window: int
+    alerts_sent: int
+    alerts: list[str]
+
+
+class StatusResponse(BaseModel):
+    enabled: bool
+    tickets_total: int
+    classified: int
+    pending: int
+    spam: int
+    tech: int
+    duplicates: int
+    taxonomy_version: int
