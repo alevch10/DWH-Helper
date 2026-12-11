@@ -49,6 +49,7 @@ CLASSIFY_SCHEMA = {
         "clarifying_questions": {"type": "array", "items": {"type": "string"}},
         "operator_answer_summary": {"type": "string"},
         "resolved": {"type": "boolean"},
+        "is_digital_product": {"type": "boolean"},
     },
     "required": [
         "category_id",
@@ -60,6 +61,7 @@ CLASSIFY_SCHEMA = {
         "clarifying_questions",
         "operator_answer_summary",
         "resolved",
+        "is_digital_product",
     ],
 }
 
@@ -104,7 +106,9 @@ def _get_articles(ticket_id: int) -> list[dict]:
 
 
 def extract_incremental(
-    start_date: date | None = None, end_date: date | None = None
+    start_date: date | None = None,
+    end_date: date | None = None,
+    articles_limit: int = 1000,
 ) -> dict:
     today = datetime.now(timezone.utc).date()
     if end_date is None:
@@ -165,8 +169,13 @@ def extract_incremental(
             ),
         )
 
+    last_saved = get_meta("last_extract_date")
+    if not last_saved or end_date.isoformat() >= last_saved:
+        set_meta("last_extract_date", end_date.isoformat())
+
     pending = execute(
-        f"SELECT id FROM {q('tickets')} WHERE NOT articles_fetched ORDER BY id LIMIT 1000"
+        f"SELECT id FROM {q('tickets')} WHERE NOT articles_fetched ORDER BY created_at DESC LIMIT %s",
+        (articles_limit,),
     )
     for row in pending:
         tid = row["id"]
@@ -237,9 +246,6 @@ def extract_incremental(
         )
         fetched_articles += 1
 
-    last_saved = get_meta("last_extract_date")
-    if not last_saved or end_date.isoformat() >= last_saved:
-        set_meta("last_extract_date", end_date.isoformat())
     return {
         "start_date": start_date,
         "end_date": end_date,
@@ -343,7 +349,9 @@ def _save_classification(
             first_contact_resolution = %s
             WHERE id = %s""",
         (
-            is_digital_product(ticket_title or "", res.get("issue_summary") or ""),
+            res["is_digital_product"]
+            if isinstance(res.get("is_digital_product"), bool)
+            else is_digital_product(ticket_title or "", res.get("issue_summary") or ""),
             lifecycle["first_agent_response_at"],
             lifecycle["customer_reply_to_question_at"],
             lifecycle["first_contact_resolution"],
@@ -620,7 +628,19 @@ def process_batch(
                 "по таксономии (category_id — верхнеуровневая категория). Дай ярлык "
                 "проблемы в формулировке клиента (problem), суть (issue_summary), "
                 "название исследования (exam_name или null), уточняющие вопросы "
-                "оператора, итоговый ответ и resolved.",
+                "оператора, итоговый ответ и resolved.\n"
+                "Отдельно определи is_digital_product — относится ли обращение к "
+                "цифровым продуктам клиники (мобильное приложение, личный кабинет, "
+                "сайт, онлайн-оплата):\n"
+                "- TRUE: баги и ошибки в приложении/ЛК (не отображается результат, "
+                "оплаченная услуга или запись, сбой, вылет, не работает кнопка); "
+                "проблемы с функционалом (не могу войти, зарегистрироваться, "
+                "восстановить пароль, записаться или оплатить через приложение/сайт); "
+                "пациент не может найти нужный раздел или данные в приложении; "
+                "вопросы и предложения по развитию функционала (Feature Request).\n"
+                "- FALSE: чисто медицинские вопросы, просьба выслать готовые результаты "
+                "на почту без проблемы с ЛК, запрос справок/чеков, ДМС и страховые "
+                "вопросы, жалобы на персонал или очередь, ЭЛН на Госуслугах.",
                 user=f"ТАКСОНОМИЯ:\n{tax_text}\n\nПЕРЕПИСКА:\n{conv}",
                 schema=CLASSIFY_SCHEMA,
             )

@@ -50,7 +50,7 @@ async def extract_pipeline(
     with pipeline_lock("extract"):
         await run_in_threadpool(init_schema)
         return await run_in_threadpool(
-            service.extract_incremental, payload.start_date, payload.end_date
+            service.extract_incremental, payload.start_date, payload.end_date, payload.articles_limit
         )
 
 

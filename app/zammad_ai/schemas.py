@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 class ExtractRequest(BaseModel):
     start_date: date | None = None
     end_date: date | None = None
+    articles_limit: int = Field(1000, ge=1, le=10000)
 
 
 class ExtractResponse(BaseModel):
