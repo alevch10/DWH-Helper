@@ -318,3 +318,53 @@ def test_extract_bounce_host_and_incident_detection(monkeypatch):
     assert len(found) == 1
     assert "severstal.com" in found[0][1]
     assert "25" in found[0][1]
+
+
+def test_process_batch_end_to_end_with_mock_llm(monkeypatch):
+    from datetime import datetime, timezone
+    from app.zammad_ai import service
+
+    fake_row = {
+        "id": 100, "number": "22541000", "title": "Вопрос по ЛК",
+        "created_at": datetime(2026, 12, 1, tzinfo=timezone.utc),
+        "emk": None,
+    }
+    fake_articles = [
+        {"sender": "Customer", "internal": False, "body_text": "Не открывается личный кабинет, ошибка входа",
+         "created_at": datetime(2026, 12, 1, tzinfo=timezone.utc)},
+        {"sender": "Agent", "internal": False, "body_text": "Восстановите пароль через кнопку на экране входа.",
+         "created_at": datetime(2026, 12, 1, 1, tzinfo=timezone.utc)},
+    ]
+    llm_resp = {
+        "category_id": 1, "subcategory_id": None, "new_category": None,
+        "problem": "Не открывается ЛК", "issue_summary": "Ошибка входа в ЛК",
+        "exam_name": None, "clarifying_questions": [],
+        "operator_answer_summary": "Инструкция по сбросу пароля", "resolved": True,
+        "is_digital_product": True,
+    }
+
+    class FakeOllama:
+        def __init__(self, *a, **kw): pass
+        def chat(self, **kw): return llm_resp
+
+    monkeypatch.setattr(service, "_taxonomy_text", lambda: ("[1] Приложение", {1}, {}))
+    monkeypatch.setattr(service, "_build_matcher", lambda: service.TemplateMatcher())
+    monkeypatch.setattr(service, "taxonomy_version", lambda: 1)
+    monkeypatch.setattr(service, "OllamaClient", FakeOllama)
+    monkeypatch.setattr(service, "_get_articles", lambda tid: fake_articles)
+
+    def fake_execute(sql, params=None):
+        if "SELECT t.* FROM" in sql:
+            return [fake_row]
+        if "SELECT title FROM" in sql:
+            return [{"title": "Вопрос по ЛК"}]
+        return []
+
+    saved = []
+    monkeypatch.setattr(service, "execute", fake_execute)
+    monkeypatch.setattr(service, "_save_classification", lambda *a, **kw: saved.append(a[0]))
+
+    stats = service.process_batch(limit=5, dry_run=False, llm_delay=0, concurrency=2)
+    assert stats["by_llm"] == 1
+    assert stats["processed"] == 1
+    assert saved == [100]

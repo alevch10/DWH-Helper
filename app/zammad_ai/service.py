@@ -600,6 +600,7 @@ def process_batch(
 
     logger.info("Process: выбрано %d тикетов (since=%s, limit=%s, workers=%s, delay=%s)",
                 len(rows), effective_since, limit, ocfg.concurrency, ocfg.delay)
+    rows_by_id = {r['id']: r for r in rows}
     futures: dict = {}
     pool = ThreadPoolExecutor(max_workers=max(1, ocfg.concurrency))
     try:
