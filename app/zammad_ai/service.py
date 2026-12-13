@@ -122,9 +122,9 @@ def extract_incremental(
     logger.info("Extract: период %s — %s, articles_limit=%s", start_date, end_date, articles_limit)
     client = ZammadClient()
     tickets = client.search_tickets_range(start_date, end_date, field="updated_at")
-    logger.info("Extract: найдено %d тикетов (%d новых)", len(tickets), new_count)
     new_count = 0
     fetched_articles = 0
+    logger.info("Extract: найдено %d тикетов", len(tickets))
 
     for t in tickets:
         title = t.get("title") or ""

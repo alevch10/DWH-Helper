@@ -368,3 +368,42 @@ def test_process_batch_end_to_end_with_mock_llm(monkeypatch):
     assert stats["by_llm"] == 1
     assert stats["processed"] == 1
     assert saved == [100]
+
+
+def test_extract_incremental_with_mock_zammad(monkeypatch):
+    from datetime import datetime, timezone
+    from app.zammad_ai import service
+
+    now = datetime(2026, 12, 13, tzinfo=timezone.utc)
+    ticket = {
+        "id": 500, "number": "22550000", "title": "Вопрос",
+        "created_at": now.isoformat(), "updated_at": now.isoformat(),
+        "state": "open", "priority": "normal", "group": "Support",
+        "customer": {"firstname": "Иван", "lastname": "Иванов"},
+    }
+    articles = [
+        {"id": 1, "sender": "Customer", "internal": False, "content_type": "text/html",
+         "body": "ФИО: Иванов Иван Иванович<br>ЭМК: 11111111-2222-3333-4444-555555555555<br>Вопрос по записи",
+         "created_at": now.isoformat()},
+    ]
+
+    class FakeZammad:
+        def __init__(self, *a, **kw): pass
+        def search_tickets_range(self, *a, **kw): return [ticket]
+        def articles_by_ticket(self, tid): return articles
+
+    monkeypatch.setattr(service, "ZammadClient", FakeZammad)
+    monkeypatch.setattr(service, "get_meta", lambda *a, **kw: "2026-12-01")
+    monkeypatch.setattr(service, "set_meta", lambda *a, **kw: None)
+
+    def fake_execute(sql, params=None):
+        if "SELECT id FROM" in sql and "NOT articles_fetched" in sql:
+            return [{"id": 500}]
+        if "SELECT id FROM" in sql:
+            return []
+        return []
+
+    monkeypatch.setattr(service, "execute", fake_execute)
+    res = service.extract_incremental(articles_limit=10)
+    assert res["new_tickets"] == 1
+    assert res["articles_fetched"] == 1
