@@ -178,3 +178,15 @@ class TestConvertType:
             ValueError, match="Cannot convert value 'not-a-uuid' to uuid"
         ):
             convert_type("not-a-uuid", "uuid")
+
+
+def test_json_convert_fixes_invalid_single_quote_escape():
+    import json
+    from app.etl.utils import convert_type
+
+    raw = '{"reason": "Won\\\'t"}'
+    fixed = convert_type(raw, "json")
+    assert json.loads(fixed) == {"reason": "Won't"}
+
+    broken = convert_type("plain broken {text", "json")
+    assert json.loads(broken) == "plain broken {text"

@@ -24,6 +24,7 @@ class ProcessRequest(BaseModel):
     dry_run: bool = False
     llm_delay: float | None = Field(None, ge=0)
     ignore_subjects: str | None = None
+    concurrency: int | None = Field(None, ge=1, le=16, description="Параллельных воркеров LLM")
     since_date: date | None = Field(
         None, description="Обрабатывать тикеты не старше этой даты"
     )

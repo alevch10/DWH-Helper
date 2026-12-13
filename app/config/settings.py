@@ -151,6 +151,7 @@ class BitrixSettings(BaseModel):
     spike_min_count: int = 15
     window_hours: int = 3
     cooldown_hours: int = 6
+    tech_incident_threshold: int = 20
 
 
 class AmplitudeSettings(BaseModel):

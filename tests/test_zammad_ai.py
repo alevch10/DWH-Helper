@@ -298,3 +298,23 @@ def test_process_batch_accepts_llm_delay_override(monkeypatch):
     res = service.process_batch(limit=0, dry_run=True, llm_delay=0)
     assert res["dry_run"] is True
     assert res["processed"] == 0
+
+
+def test_extract_bounce_host_and_incident_detection(monkeypatch):
+    from app.zammad_ai import incidents
+
+    body = ("This is the mail system at host severstal.com.\n"
+            "I'm sorry to have to inform you that your message could not be delivered.")
+    assert incidents.extract_bounce_host(body) == "severstal.com"
+    assert incidents.is_bounce_text("Undelivered Mail Returned to Sender")
+
+    fake_rows = [
+        {"id": i, "title": "Undelivered Mail Returned to Sender",
+         "body_text": body, "created_at": None}
+        for i in range(25)
+    ]
+    monkeypatch.setattr(incidents, "execute", lambda *a, **kw: fake_rows)
+    found = incidents.detect_tech_incidents(hours=24, min_count=20)
+    assert len(found) == 1
+    assert "severstal.com" in found[0][1]
+    assert "25" in found[0][1]

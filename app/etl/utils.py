@@ -91,17 +91,22 @@ def convert_type(
                     json.loads(value)
                     return value
                 except json.JSONDecodeError:
+                    import re as _re
                     fixed = value.replace('\\"', '"')
+                    # \' — невалидный escape в JSON (апостроф экранировать не нужно)
+                    fixed = fixed.replace("\\'", "'")
+                    # Прочие невалидные \x-последовательности -> \\x
+                    fixed = _re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', fixed)
                     try:
                         json.loads(fixed)
-                        logger.debug("Fixed double-escaped JSON string")
+                        logger.debug("Fixed invalid JSON escapes")
                         return fixed
                     except json.JSONDecodeError:
                         logger.warning(
-                            "Could not parse JSON even after fixing double escapes: %s",
+                            "Invalid JSON from source, wrapping as JSON string: %s",
                             value[:200],
                         )
-                        return fixed
+                        return json.dumps(fixed, ensure_ascii=False)
             else:
                 return str(value)
         elif target_type == "array":

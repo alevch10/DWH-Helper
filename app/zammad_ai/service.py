@@ -1,6 +1,7 @@
 """Оркестрация пайплайна AI-классификации обращений Zammad."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 
 from psycopg2.extras import Json
@@ -118,15 +119,17 @@ def extract_incremental(
         start_date = date.fromisoformat(last) if last else end_date - timedelta(days=1)
         start_date = min(start_date, end_date - timedelta(days=1))
 
+    logger.info("Extract: период %s — %s, articles_limit=%s", start_date, end_date, articles_limit)
     client = ZammadClient()
     tickets = client.search_tickets_range(start_date, end_date, field="updated_at")
+    logger.info("Extract: найдено %d тикетов (%d новых)", len(tickets), new_count)
     new_count = 0
     fetched_articles = 0
 
     for t in tickets:
         title = t.get("title") or ""
-        is_spam = is_spam_message(title)
         is_tech = is_tech_message(title)
+        is_spam = is_spam_message(title) and not is_tech
         existing = execute(f"SELECT id FROM {q('tickets')} WHERE id = %s", (t["id"],))
         if not existing:
             new_count += 1
@@ -455,19 +458,64 @@ def _check_exam_duplicate(
     return rows[0]["id"] if rows else None
 
 
+def _classify_with_llm(client: OllamaClient, tax_text: str, conv: str) -> dict:
+    return client.chat(
+        system="Ты — аналитик поддержки медицинской клиники. Классифицируй обращение "
+        "по таксономии (category_id — верхнеуровневая категория). Дай ярлык "
+        "проблемы в формулировке клиента (problem), суть (issue_summary), "
+        "название исследования (exam_name или null), уточняющие вопросы "
+        "оператора, итоговый ответ и resolved.\n"
+        "Отдельно определи is_digital_product — относится ли обращение к "
+        "цифровым продуктам клиники (мобильное приложение, личный кабинет, "
+        "сайт, онлайн-оплата):\n"
+        "- TRUE: баги и ошибки в приложении/ЛК (не отображается результат, "
+        "оплаченная услуга или запись, сбой, вылет, не работает кнопка); "
+        "проблемы с функционалом (не могу войти, зарегистрироваться, "
+        "восстановить пароль, записаться или оплатить через приложение/сайт); "
+        "пациент не может найти нужный раздел или данные в приложении; "
+        "вопросы и предложения по развитию функционала (Feature Request).\n"
+        "- FALSE: чисто медицинские вопросы, просьба выслать готовые результаты "
+        "на почту без проблемы с ЛК, запрос справок/чеков, ДМС и страховые "
+        "вопросы, жалобы на персонал или очередь, ЭЛН на Госуслугах.",
+        user=f"ТАКСОНОМИЯ:\n{tax_text}\n\nПЕРЕПИСКА:\n{conv}",
+        schema=CLASSIFY_SCHEMA,
+    )
+
+
+
+def _mark_duplicate(tid: int, dup_of: int) -> None:
+    execute(
+        f"UPDATE {q('tickets')} SET is_duplicate = TRUE, duplicate_of = %s WHERE id = %s",
+        (dup_of, tid),
+    )
+    execute(
+        f"""INSERT INTO {q("classifications")}
+            (ticket_id, category_id, problem, issue_summary, status, handled_by)
+            SELECT %s, cl.category_id, 'Дубликат обращения', %s, 'done', 'duplicate'
+            FROM {q("classifications")} cl WHERE cl.ticket_id = %s
+            ON CONFLICT (ticket_id) DO UPDATE SET
+                status = 'done', handled_by = 'duplicate',
+                issue_summary = EXCLUDED.issue_summary, processed_at = now()""",
+        (tid, f"Дубликат тикета {dup_of}", dup_of),
+    )
+
 def process_batch(
     limit: int = 50,
     dry_run: bool = False,
     llm_delay: float | None = None,
     ignore_subjects: str | None = None,
     since_date: date | None = None,
+    concurrency: int | None = None,
 ) -> dict:
     cfg = settings.zammadai.model_copy()
     ocfg = settings.ollama.model_copy()
     if llm_delay is not None:
         ocfg.delay = llm_delay
+    if concurrency is not None:
+        ocfg.concurrency = max(1, concurrency)
     if ignore_subjects is not None:
         cfg.ignore_subjects = ignore_subjects
+
     tax_text, valid_cats, sub_to_parent = _taxonomy_text()
     if not valid_cats:
         raise RuntimeError("Таксономия в zammad_ai.categories пуста")
@@ -500,6 +548,7 @@ def process_batch(
         "processed": 0,
         "by_llm": 0,
         "by_similarity": 0,
+        "by_regex": 0,
         "duplicates": 0,
         "errors": 0,
         "dry_run": dry_run,
@@ -507,158 +556,151 @@ def process_batch(
 
     from app.zammad_ai.rules import matches_any, _split_patterns
 
-    for t in rows:
-        tid = t["id"]
-        articles = _get_articles(tid)
-        conv = build_conversation(articles, max_chars=settings.ollama.max_conv_chars)
-        if not conv:
-            continue
+    logger.info("Process: выбрано %d тикетов (since=%s, limit=%s, workers=%s, delay=%s)",
+                len(rows), effective_since, limit, ocfg.concurrency, ocfg.delay)
+    futures: dict = {}
+    pool = ThreadPoolExecutor(max_workers=max(1, ocfg.concurrency))
+    try:
+        for t in rows:
+            tid = t["id"]
+            articles = _get_articles(tid)
+            conv = build_conversation(articles, max_chars=ocfg.max_conv_chars)
+            if not conv:
+                continue
 
-        # Шаблон «Запрос отправки обследования по email» — полностью без LLM
-        cust_msgs = [
-            strip_external_warning(a["body_text"] or "").strip()
-            for a in articles
-            if a["sender"] == "Customer"
-            and not a.get("internal")
-            and not is_auto_reply(a.get("body_text") or "")
-        ]
-        exam_req = parse_exam_request(t["title"] or "", cust_msgs)
-        if exam_req:
-            stats["by_regex"] = stats.get("by_regex", 0) + 1
-            if not dry_run:
-                dup_of = _check_exam_duplicate(
-                    exam_req["emk"], exam_req["exam"], tid, t["created_at"]
-                )
-                if dup_of:
-                    execute(
-                        f"UPDATE {q('tickets')} SET is_duplicate = TRUE, duplicate_of = %s WHERE id = %s",
-                        (dup_of, tid),
+            # Шаблон «Запрос отправки обследования по email» — полностью без LLM
+            cust_msgs = [
+                strip_external_warning(a["body_text"] or "").strip()
+                for a in articles
+                if a["sender"] == "Customer"
+                and not a.get("internal")
+                and not is_auto_reply(a.get("body_text") or "")
+            ]
+            exam_req = parse_exam_request(t["title"] or "", cust_msgs)
+            if exam_req:
+                stats["by_regex"] += 1
+                if not dry_run:
+                    dup_of = _check_exam_duplicate(
+                        exam_req["emk"], exam_req["exam"], tid, t["created_at"]
                     )
-                    stats["duplicates"] += 1
-                    continue
-                cat_id = _find_results_category_id() or next(iter(valid_cats))
-                _save_classification(
-                    tid,
-                    {
-                        "category_id": cat_id,
-                        "subcategory_id": None,
-                        "problem": f"Запрос результатов: {exam_req['exam']}",
-                        "issue_summary": f"Клиент просит направить результаты обследования "
-                        f"«{exam_req['exam']}» от {exam_req['exam_date']} на email",
-                        "exam_name": exam_req["exam"],
-                        "clarifying_questions": [],
-                        "operator_answer_summary": "",
-                        "resolved": False,
-                    },
-                    valid_cats,
-                    sub_to_parent,
-                    version,
-                    "regex",
-                )
+                    if dup_of:
+                        _mark_duplicate(tid, dup_of)
+                        stats["duplicates"] += 1
+                        continue
+                    cat_id = _find_results_category_id() or next(iter(valid_cats))
+                    _save_classification(
+                        tid,
+                        {
+                            "category_id": cat_id,
+                            "subcategory_id": None,
+                            "problem": f"Запрос результатов: {exam_req['exam']}",
+                            "issue_summary": f"Клиент просит направить результаты обследования "
+                            f"«{exam_req['exam']}» от {exam_req['exam_date']} на email",
+                            "exam_name": exam_req["exam"],
+                            "clarifying_questions": [],
+                            "operator_answer_summary": "",
+                            "resolved": False,
+                        },
+                        valid_cats,
+                        sub_to_parent,
+                        version,
+                        "regex",
+                    )
+                    execute(
+                        f"UPDATE {q('tickets')} SET is_digital_product = TRUE WHERE id = %s",
+                        (tid,),
+                    )
+                continue
+
+            if matches_any(t["title"] or "", _split_patterns(cfg.ignore_subjects)):
+                stats["by_similarity"] += 1
+                if not dry_run:
+                    _save_classification(
+                        tid,
+                        {
+                            "category_id": None,
+                            "subcategory_id": None,
+                            "problem": "Игнорируемое техническое письмо",
+                            "issue_summary": "Письмо из списка игнорируемых",
+                            "exam_name": None,
+                            "clarifying_questions": [],
+                            "operator_answer_summary": "",
+                            "resolved": True,
+                        },
+                        valid_cats,
+                        sub_to_parent,
+                        version,
+                        "rule",
+                    )
+                continue
+
+            dup_of = None
+            if not dry_run:
+                try:
+                    dup_of = _check_duplicate(client, t, articles)
+                except Exception as e:
+                    logger.warning("Тикет %s (%s): ошибка проверки дубликата LLM: %s",
+                                   t.get("number"), t["id"], e)
+            if dup_of:
+                if not dry_run:
+                    _mark_duplicate(tid, dup_of)
+                stats["duplicates"] += 1
+                continue
+
+            match = matcher.match(conv)
+            if match:
+                stats["by_similarity"] += 1
+                cat_name, _, _ = match
+                if not dry_run:
+                    cat_id = next((cid for cid in valid_cats), None)
+                    _save_classification(
+                        tid,
+                        {
+                            "category_id": cat_id,
+                            "subcategory_id": None,
+                            "problem": conv[:80],
+                            "issue_summary": conv[:250],
+                            "exam_name": None,
+                            "clarifying_questions": [],
+                            "operator_answer_summary": "",
+                            "resolved": True,
+                        },
+                        valid_cats,
+                        sub_to_parent,
+                        version,
+                        "similarity",
+                    )
+                continue
+
+            if dry_run:
+                stats["by_llm"] += 1
+                continue
+
+            futures[pool.submit(_classify_with_llm, client, tax_text, conv)] = tid
+
+        for fut in as_completed(futures):
+            tid = futures[fut]
+            try:
+                res = fut.result()
+                _save_classification(tid, res, valid_cats, sub_to_parent, version, "llm")
+                stats["by_llm"] += 1
+            except Exception as e:
+                logger.error("Тикет %s: ошибка классификации: %s", tid, e)
                 execute(
-                    f"UPDATE {q('tickets')} SET is_digital_product = TRUE WHERE id = %s",
-                    (tid,),
+                    f"""INSERT INTO {q("classifications")} (ticket_id, status, error, attempts)
+                        VALUES (%s, 'error', %s, 1)
+                        ON CONFLICT (ticket_id) DO UPDATE SET
+                            status = 'error', error = EXCLUDED.error,
+                            attempts = {q("classifications")}.attempts + 1""",
+                    (tid, str(e)[:500]),
                 )
-            continue
+                stats["errors"] += 1
+            stats["processed"] += 1
+    finally:
+        pool.shutdown(wait=True)
 
-        if matches_any(t["title"] or "", _split_patterns(cfg.ignore_subjects)):
-            stats["by_similarity"] += 1
-            if not dry_run:
-                _save_classification(
-                    tid,
-                    {
-                        "category_id": None,
-                        "subcategory_id": None,
-                        "problem": "Игнорируемое техническое письмо",
-                        "issue_summary": "Письмо из списка игнорируемых",
-                        "exam_name": None,
-                        "clarifying_questions": [],
-                        "operator_answer_summary": "",
-                        "resolved": True,
-                    },
-                    valid_cats,
-                    sub_to_parent,
-                    version,
-                    "rule",
-                )
-            continue
-
-        dup_of = _check_duplicate(client, t, articles) if not dry_run else None
-        if dup_of:
-            stats["duplicates"] += 1
-            if not dry_run:
-                execute(
-                    f"UPDATE {q('tickets')} SET is_duplicate = TRUE, duplicate_of = %s WHERE id = %s",
-                    (dup_of, tid),
-                )
-            continue
-
-        match = matcher.match(conv)
-        if match:
-            stats["by_similarity"] += 1
-            cat_name, _, _ = match
-            if not dry_run:
-                cat_id = next((cid for cid in valid_cats), None)
-                _save_classification(
-                    tid,
-                    {
-                        "category_id": cat_id,
-                        "subcategory_id": None,
-                        "problem": conv[:80],
-                        "issue_summary": conv[:250],
-                        "exam_name": None,
-                        "clarifying_questions": [],
-                        "operator_answer_summary": "",
-                        "resolved": True,
-                    },
-                    valid_cats,
-                    sub_to_parent,
-                    version,
-                    "similarity",
-                )
-            continue
-
-        if dry_run:
-            stats["by_llm"] += 1
-            continue
-
-        try:
-            res = client.chat(
-                system="Ты — аналитик поддержки медицинской клиники. Классифицируй обращение "
-                "по таксономии (category_id — верхнеуровневая категория). Дай ярлык "
-                "проблемы в формулировке клиента (problem), суть (issue_summary), "
-                "название исследования (exam_name или null), уточняющие вопросы "
-                "оператора, итоговый ответ и resolved.\n"
-                "Отдельно определи is_digital_product — относится ли обращение к "
-                "цифровым продуктам клиники (мобильное приложение, личный кабинет, "
-                "сайт, онлайн-оплата):\n"
-                "- TRUE: баги и ошибки в приложении/ЛК (не отображается результат, "
-                "оплаченная услуга или запись, сбой, вылет, не работает кнопка); "
-                "проблемы с функционалом (не могу войти, зарегистрироваться, "
-                "восстановить пароль, записаться или оплатить через приложение/сайт); "
-                "пациент не может найти нужный раздел или данные в приложении; "
-                "вопросы и предложения по развитию функционала (Feature Request).\n"
-                "- FALSE: чисто медицинские вопросы, просьба выслать готовые результаты "
-                "на почту без проблемы с ЛК, запрос справок/чеков, ДМС и страховые "
-                "вопросы, жалобы на персонал или очередь, ЭЛН на Госуслугах.",
-                user=f"ТАКСОНОМИЯ:\n{tax_text}\n\nПЕРЕПИСКА:\n{conv}",
-                schema=CLASSIFY_SCHEMA,
-            )
-            _save_classification(tid, res, valid_cats, sub_to_parent, version, "llm")
-            stats["by_llm"] += 1
-        except Exception as e:
-            logger.error("Тикет %s: ошибка классификации: %s", tid, e)
-            execute(
-                f"""INSERT INTO {q("classifications")} (ticket_id, status, error, attempts)
-                    VALUES (%s, 'error', %s, 1)
-                    ON CONFLICT (ticket_id) DO UPDATE SET
-                        status = 'error', error = EXCLUDED.error,
-                        attempts = {q("classifications")}.attempts + 1""",
-                (tid, str(e)[:500]),
-            )
-            stats["errors"] += 1
-        stats["processed"] += 1
-
+    logger.info("Process завершён: LLM=%d, regex=%d, без LLM=%d, дублей=%d, ошибок=%d",
+                stats["by_llm"], stats["by_regex"], stats["by_similarity"], stats["duplicates"], stats["errors"])
     return stats
 
 
@@ -737,6 +779,8 @@ def monitor(
     bitrix_chat_id: str | None = None,
     send_test: bool = False,
 ) -> dict:
+    from app.zammad_ai.incidents import detect_tech_incidents
+
     cfg = settings.zammadai.model_copy()
     bcfg = settings.bitrix.model_copy()
     if alerts_enabled is not None:
@@ -752,7 +796,8 @@ def monitor(
             "✅ Zammad AI: тестовый алерт из Airflow/API — связь с Bitrix24 работает",
             bcfg,
         )
-    hours = cfg.window_hours
+
+    hours = bcfg.window_hours
     current = execute(
         f"""SELECT count(*) FILTER (WHERE NOT is_spam AND NOT is_tech) AS total,
                    count(*) FILTER (WHERE is_tech) AS tech
@@ -775,7 +820,7 @@ def monitor(
     spike_ratio = total / baseline if baseline > 0 else 0.0
 
     candidates: list[tuple[str, str]] = []
-    if total >= cfg.spike_min_count and spike_ratio >= cfg.spike_ratio:
+    if total >= bcfg.spike_min_count and spike_ratio >= bcfg.spike_ratio:
         candidates.append(
             (
                 "spike_total",
@@ -783,19 +828,17 @@ def monitor(
                 f"(среднее за такой же интервал {baseline:.1f}, ×{spike_ratio:.1f})",
             )
         )
-    if tech >= max(5, cfg.spike_min_count // 2):
-        candidates.append(
-            (
-                "spike_tech",
-                f"⚠️ Zammad: за {hours} ч {tech} технических уведомлений (баунсов/ошибок почты)",
-            )
+    # Массовые технические инциденты за короткое окно (3 ч) и за сутки (24 ч)
+    for win in {int(hours), 24}:
+        candidates.extend(
+            detect_tech_incidents(hours=win, min_count=bcfg.tech_incident_threshold)
         )
 
     sent = 0
     for key, message in candidates:
         recent = execute(
             f"""SELECT 1 FROM {q("alerts_log")} WHERE alert_key = %s
-                AND sent_at >= now() - INTERVAL '{int(cfg.cooldown_hours)} hours'""",
+                AND sent_at >= now() - INTERVAL '{int(bcfg.cooldown_hours)} hours'""",
             (key,),
         )
         if recent:
