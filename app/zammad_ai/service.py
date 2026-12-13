@@ -499,6 +499,48 @@ def _mark_duplicate(tid: int, dup_of: int) -> None:
         (tid, f"Дубликат тикета {dup_of}", dup_of),
     )
 
+
+def _drain_futures(futures: dict, rows_by_id: dict, valid_cats: set,
+                   sub_to_parent: dict, version: int, stats: dict,
+                   block: bool = True) -> None:
+    from concurrent.futures import FIRST_COMPLETED, wait
+    if not futures:
+        return
+    if block and len(futures) < 20:
+        return
+    done, _ = wait(list(futures.keys()), return_when=FIRST_COMPLETED)
+    for fut in done:
+        tid = futures.pop(fut)
+        row = rows_by_id.get(tid, {})
+        tnum = row.get("number") or tid
+        tdate = str(row.get("created_at") or "")[:10]
+        try:
+            res = fut.result()
+            _save_classification(tid, res, valid_cats, sub_to_parent, version, "llm")
+            stats["by_llm"] += 1
+            cat_row = execute(
+                f"SELECT name FROM {q('categories')} WHERE id = %s", (res.get("category_id"),)
+            ) if res.get("category_id") else []
+            logger.info(
+                "LLM #%s (%s): категория=%s | %s",
+                tnum, tdate,
+                cat_row[0]["name"] if cat_row else res.get("new_category"),
+                str(res.get("problem"))[:90],
+            )
+        except Exception as e:
+            logger.error("Тикет #%s (%s): ошибка классификации LLM: %s", tnum, tid, e)
+            execute(
+                f"""INSERT INTO {q("classifications")} (ticket_id, status, error, attempts)
+                    VALUES (%s, 'error', %s, 1)
+                    ON CONFLICT (ticket_id) DO UPDATE SET
+                        status = 'error', error = EXCLUDED.error,
+                        attempts = {q("classifications")}.attempts + 1""",
+                (tid, str(e)[:500]),
+            )
+            stats["errors"] += 1
+            stats["last_error"] = str(e)[:300]
+        stats["processed"] += 1
+
 def process_batch(
     limit: int = 50,
     dry_run: bool = False,
@@ -678,24 +720,15 @@ def process_batch(
 
             futures[pool.submit(_classify_with_llm, client, tax_text, conv)] = tid
 
-        for fut in as_completed(futures):
-            tid = futures[fut]
-            try:
-                res = fut.result()
-                _save_classification(tid, res, valid_cats, sub_to_parent, version, "llm")
-                stats["by_llm"] += 1
-            except Exception as e:
-                logger.error("Тикет %s: ошибка классификации: %s", tid, e)
-                execute(
-                    f"""INSERT INTO {q("classifications")} (ticket_id, status, error, attempts)
-                        VALUES (%s, 'error', %s, 1)
-                        ON CONFLICT (ticket_id) DO UPDATE SET
-                            status = 'error', error = EXCLUDED.error,
-                            attempts = {q("classifications")}.attempts + 1""",
-                    (tid, str(e)[:500]),
+            _drain_futures(futures, rows_by_id, valid_cats, sub_to_parent, version, stats)
+            if stats["processed"] > 0 and stats["processed"] % 25 == 0:
+                logger.info(
+                    "Process прогресс: LLM=%d (regex=%d, без LLM=%d, дублей=%d, ошибок=%d)",
+                    stats["processed"], stats["by_regex"],
+                    stats["by_similarity"], stats["duplicates"], stats["errors"],
                 )
-                stats["errors"] += 1
-            stats["processed"] += 1
+        while futures:
+            _drain_futures(futures, rows_by_id, valid_cats, sub_to_parent, version, stats, block=False)
     finally:
         pool.shutdown(wait=True)
 

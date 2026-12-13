@@ -2,6 +2,7 @@
 
 FROM python:3.13-alpine AS builder
 
+ENV PYTHONUNBUFFERED=1
 WORKDIR /app
 
 # Устанавливаем зависимости для компиляции
@@ -23,6 +24,7 @@ RUN poetry config virtualenvs.create false \
 # ------ ВТОРОЙ ЭТАП: финальный образ ------
 FROM python:3.13-alpine
 
+ENV PYTHONUNBUFFERED=1
 WORKDIR /app
 
 # Устанавливаем ТОЛЬКО runtime-зависимости
