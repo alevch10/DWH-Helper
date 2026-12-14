@@ -1,6 +1,5 @@
 """Клиент отправки уведомлений в Bitrix24 через входящий вебхук (scope im)."""
 
-import re
 
 import httpx
 

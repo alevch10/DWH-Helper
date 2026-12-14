@@ -1,6 +1,6 @@
 """Детерминированные правила: ignore-лист, спам, техсообщения, сходство ≥70%."""
 
-import difflib
+
 import re
 from typing import Iterable
 
@@ -19,6 +19,15 @@ DEFAULT_SPAM_RE = re.compile(
     r"купить\s+базу\s+контактов|unsubscribe|отписаться\s+от\s+рассылки",
     re.IGNORECASE,
 )
+
+_STOPWORDS = frozenset({
+    "и", "в", "на", "не", "что", "я", "с", "по", "для", "как", "это", "у", "из",
+    "за", "от", "до", "о", "об", "к", "про", "или", "но", "же", "ли", "бы", "то",
+    "здравствуйте", "добрый", "день", "вечер", "утро", "пожалуйста", "спасибо",
+    "клиника", "скандинавия", "связи", "вас", "вы", "мы", "наш", "наша", "наши",
+    "буду", "будет", "если", "когда", "где", "можно", "нужно", "хочу", "прошу",
+    "ответ", "письмо", "обращение", "вопрос", "дня", "дату", "время", "номер",
+})
 
 DIGITAL_PRODUCTS_RE = re.compile(
     r"личн(?:ый|ого|ом)\s+кабинет|\bлк\b|приложени|мобильн|ios|android|"
@@ -137,16 +146,22 @@ class TemplateMatcher:
             self.templates.append((norm, category, tag))
 
     def match(self, text: str) -> tuple[str, str, float] | None:
+        """Быстрое сходство по множеству значимых слов (без SequenceMatcher)."""
         norm = normalize_text(text)
-        if len(norm.split()) < 4:
+        words = norm.split()
+        if len(words) < 4:
             return None
+        tokens = {w for w in words if w not in _STOPWORDS and len(w) > 2}
+        if len(tokens) < 3:
+            tokens = set(words)
         best: tuple[str, str, float] | None = None
         for tpl_norm, category, tag in self.templates:
-            if abs(len(tpl_norm) - len(norm)) / max(len(tpl_norm), len(norm), 1) > 0.35:
+            tpl_tokens = {w for w in tpl_norm.split() if w not in _STOPWORDS and len(w) > 2}
+            if not tpl_tokens:
                 continue
-            ratio = difflib.SequenceMatcher(
-                None, norm, tpl_norm, autojunk=False
-            ).ratio()
+            if abs(len(tpl_tokens) - len(tokens)) / max(len(tpl_tokens), len(tokens), 1) > 0.5:
+                continue
+            ratio = len(tokens & tpl_tokens) / min(len(tokens), len(tpl_tokens))
             if ratio >= self.threshold and (best is None or ratio > best[2]):
                 best = (category, tag, ratio)
         return best

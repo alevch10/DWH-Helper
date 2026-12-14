@@ -407,3 +407,53 @@ def test_extract_incremental_with_mock_zammad(monkeypatch):
     res = service.extract_incremental(articles_limit=10)
     assert res["new_tickets"] == 1
     assert res["articles_fetched"] == 1
+
+
+def test_extract_multiple_articles_edge_cases(monkeypatch):
+    from datetime import datetime, timezone
+    from app.zammad_ai import service
+
+    now = datetime(2026, 12, 13, tzinfo=timezone.utc)
+    tickets = [
+        {"id": 1, "number": "1", "title": "Нормальный", "created_at": now.isoformat(),
+         "updated_at": now.isoformat(), "state": "open"},
+        {"id": 2, "number": "2", "title": "Пустая переписка", "created_at": now.isoformat(),
+         "updated_at": now.isoformat(), "state": "open"},
+        {"id": 3, "number": "3", "title": "Внешнее письмо", "created_at": now.isoformat(),
+         "updated_at": now.isoformat(), "state": "open"},
+    ]
+    bodies = {
+        1: [{"id": 11, "sender": "Customer", "internal": False, "content_type": "text/html",
+             "body": "<p>ФИО: Петров Пётр</p><p>Вопрос</p>", "created_at": now.isoformat()}],
+        2: [{"id": 21, "sender": "System", "internal": False, "content_type": "text/html",
+             "body": "Здравствуйте! Это автоматический ответ, чтобы вы знали.", "created_at": now.isoformat()}],
+        3: [{"id": 31, "sender": "Customer", "internal": False, "content_type": "text/plain",
+             "body": "ВНИМАНИЕ! Письмо было отправлено внешним отправителем. Не переходите по ссылкам и не открывайте вложения, пока не убедитесь, что это безопасно.\nПрошу прислать чек", "created_at": now.isoformat()}],
+    }
+
+    class FakeZammad:
+        def __init__(self, *a, **kw): pass
+        def search_tickets_range(self, *a, **kw): return tickets
+        def articles_by_ticket(self, tid): return bodies[tid]
+
+    monkeypatch.setattr(service, "ZammadClient", FakeZammad)
+    monkeypatch.setattr(service, "get_meta", lambda *a, **kw: "2026-12-01")
+    monkeypatch.setattr(service, "set_meta", lambda *a, **kw: None)
+    saved_articles = []
+
+    def fake_execute(sql, params=None):
+        if "NOT articles_fetched" in sql:
+            return [{"id": 1}, {"id": 2}, {"id": 3}]
+        if "SELECT id FROM" in sql:
+            return []
+        if "INSERT INTO" in sql and "ticket_articles" in sql:
+            saved_articles.append(params)
+        return []
+
+    monkeypatch.setattr(service, "execute", fake_execute)
+    res = service.extract_incremental(articles_limit=10)
+    assert res["new_tickets"] == 3
+    assert res["articles_fetched"] == 3
+    assert len(saved_articles) == 3
+    # Внешнее предупреждение срезано при сохранении
+    assert saved_articles[2][5] == "Прошу прислать чек"

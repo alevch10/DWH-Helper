@@ -48,16 +48,16 @@ class OllamaClient:
                         "WHERE key = 'ollama_last_call_at' FOR UPDATE"
                     )
                     last = float(cur.fetchone()["value"])
-                    wait = max(0.0, last + delay - now)
-                    if wait:
-                        time.sleep(wait)
-                        now = time.time()
+                    slot = max(now, last + delay)
+                    wait = max(0.0, slot - now)
                     cur.execute(
                         f"UPDATE {self.rate_limit_table} SET value = %s "
                         "WHERE key = 'ollama_last_call_at'",
-                        (str(now),),
+                        (str(slot),),
                     )
                 repo.commit(conn)
+                if wait:
+                    time.sleep(wait)
                 return
             except Exception as e:
                 repo.rollback(conn)

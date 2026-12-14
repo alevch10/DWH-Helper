@@ -3,8 +3,7 @@
 from psycopg2.extras import Json
 
 from app.config.logger import get_logger
-from app.config.settings import settings
-from app.zammad_ai.db import bump_version, execute, q, set_meta, taxonomy_version
+from app.zammad_ai.db import bump_version, execute, q
 from app.ollama.client import OllamaClient
 from app.zammad_ai.text_utils import build_conversation
 

@@ -7,7 +7,6 @@ import re
 from collections import Counter
 
 from app.config.logger import get_logger
-from app.config.settings import settings
 from app.zammad_ai.db import execute, q
 
 logger = get_logger(__name__)

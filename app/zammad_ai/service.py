@@ -1,7 +1,6 @@
 """Оркестрация пайплайна AI-классификации обращений Zammad."""
 
-import json
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 
 from psycopg2.extras import Json
@@ -14,7 +13,6 @@ from app.ollama.client import OllamaClient
 from app.zammad_ai.rules import (
     TemplateMatcher,
     is_digital_product,
-    is_ignored_subject,
     is_spam_message,
     is_tech_message,
     parse_exam_request,
@@ -189,7 +187,7 @@ def extract_incremental(
             continue
         cleaned = []
         for a in arts:
-            body = html_to_text(a.get("body") or "")
+            body = strip_external_warning(html_to_text(a.get("body") or ""))
             cleaned.append(
                 {
                     "sender": a.get("sender"),
