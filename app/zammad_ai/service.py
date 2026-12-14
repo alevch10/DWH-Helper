@@ -141,11 +141,12 @@ def extract_incremental(
         )
         execute(
             f"""INSERT INTO {q("tickets")}
-                (id, number, title, created_at, updated_at, state, priority,
+                (id, number, title, created_at, updated_at, closed_at, state, priority,
                  group_name, customer_name, is_spam, is_tech, raw)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                 ON CONFLICT (id) DO UPDATE SET
                     updated_at = EXCLUDED.updated_at,
+                    closed_at = COALESCE(EXCLUDED.closed_at, {q('tickets')}.closed_at),
                     state = EXCLUDED.state,
                     priority = EXCLUDED.priority,
                     group_name = EXCLUDED.group_name,

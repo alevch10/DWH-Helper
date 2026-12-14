@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS {schema}.tickets (
     duplicate_of BIGINT,
     articles_fetched BOOLEAN NOT NULL DEFAULT FALSE,
     zammad_synced_at TIMESTAMPTZ,
+    closed_at TIMESTAMPTZ,
     first_agent_response_at TIMESTAMPTZ,
     first_question_at TIMESTAMPTZ,
     customer_reply_to_question_at TIMESTAMPTZ,
@@ -38,6 +39,36 @@ CREATE TABLE IF NOT EXISTS {schema}.tickets (
     raw JSONB,
     fetched_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE {schema}.tickets ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
+UPDATE {schema}.tickets SET closed_at = (raw->>'close_at')::timestamptz
+WHERE closed_at IS NULL AND raw->>'close_at' IS NOT NULL;
+
+CREATE OR REPLACE VIEW {schema}.v_dashboard_tickets AS
+SELECT t.id AS ticket_id,
+       t.number,
+       t.created_at,
+       date_trunc('day', t.created_at)::date AS created_day,
+       t.closed_at,
+       t.state,
+       t.priority,
+       t.group_name,
+       t.is_spam,
+       t.is_tech,
+       t.is_duplicate,
+       COALESCE(t.is_digital_product, FALSE) AS is_digital_product,
+       c.name AS category,
+       sc.name AS subcategory,
+       cl.exam_name,
+       cl.problem,
+       cl.resolved,
+       t.first_contact_resolution,
+       EXTRACT(EPOCH FROM (t.first_agent_response_at - t.created_at)) / 60.0 AS first_response_minutes,
+       EXTRACT(EPOCH FROM (COALESCE(t.closed_at, CASE WHEN cl.resolved THEN cl.processed_at END) - t.created_at)) / 60.0 AS resolution_minutes
+FROM {schema}.tickets t
+LEFT JOIN {schema}.classifications cl ON cl.ticket_id = t.id AND cl.status = 'done'
+LEFT JOIN {schema}.categories c ON c.id = cl.category_id
+LEFT JOIN {schema}.categories sc ON sc.id = cl.subcategory_id
+WHERE NOT t.is_spam AND NOT t.is_tech AND NOT t.is_duplicate;
 
 CREATE TABLE IF NOT EXISTS {schema}.ticket_articles (
     id BIGINT PRIMARY KEY,
