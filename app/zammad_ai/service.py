@@ -473,9 +473,14 @@ def _classify_with_llm(client: OllamaClient, tax_text: str, conv: str) -> dict:
         "восстановить пароль, записаться или оплатить через приложение/сайт); "
         "пациент не может найти нужный раздел или данные в приложении; "
         "вопросы и предложения по развитию функционала (Feature Request).\n"
-        "- FALSE: чисто медицинские вопросы, просьба выслать готовые результаты "
-        "на почту без проблемы с ЛК, запрос справок/чеков, ДМС и страховые "
-        "вопросы, жалобы на персонал или очередь, ЭЛН на Госуслугах.",
+        "- FALSE: чисто медицинские вопросы; просьба направить готовые результаты "
+        "обследования на электронную почту; уточнение сроков готовности результатов; "
+        "запрос справок/чеков; ДМС и страховые вопросы; жалобы на персонал или очередь; "
+        "ЭЛН на Госуслугах. ВАЖНО: упоминание личного кабинета или приложения как "
+        "источника данных — НЕ признак цифрового продукта, если в работе самого "
+        "приложения/ЛК нет ошибки или сбоя (например: «где мой анализ?» — FALSE, "
+        "а «сдал анализ неделю назад, в приложении результат не отображается, хотя "
+        "в регистратуре сказали, что готов» — TRUE).",
         user=f"ТАКСОНОМИЯ:\n{tax_text}\n\nПЕРЕПИСКА:\n{conv}",
         schema=CLASSIFY_SCHEMA,
     )
@@ -557,6 +562,8 @@ def process_batch(
     if ignore_subjects is not None:
         cfg.ignore_subjects = ignore_subjects
 
+    if not dry_run:
+        set_meta("stop_requested", "0")
     tax_text, valid_cats, sub_to_parent = _taxonomy_text()
     if not valid_cats:
         raise RuntimeError("Таксономия в zammad_ai.categories пуста")
@@ -593,6 +600,7 @@ def process_batch(
         "duplicates": 0,
         "errors": 0,
         "dry_run": dry_run,
+        "stopped": False,
     }
 
     from app.zammad_ai.rules import matches_any, _split_patterns
@@ -604,6 +612,10 @@ def process_batch(
     pool = ThreadPoolExecutor(max_workers=max(1, ocfg.concurrency))
     try:
         for t in rows:
+            if stats["processed"] % 5 == 0 and get_meta("stop_requested") == "1":
+                logger.warning("Process остановлен по запросу /stop после %d тикетов", stats["processed"])
+                stats["stopped"] = True
+                break
             tid = t["id"]
             articles = _get_articles(tid)
             conv = build_conversation(articles, max_chars=ocfg.max_conv_chars)
@@ -647,10 +659,6 @@ def process_batch(
                         sub_to_parent,
                         version,
                         "regex",
-                    )
-                    execute(
-                        f"UPDATE {q('tickets')} SET is_digital_product = TRUE WHERE id = %s",
-                        (tid,),
                     )
                 continue
 

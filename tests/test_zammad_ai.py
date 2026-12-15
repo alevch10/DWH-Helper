@@ -350,6 +350,8 @@ def test_process_batch_end_to_end_with_mock_llm(monkeypatch):
     monkeypatch.setattr(service, "_taxonomy_text", lambda: ("[1] Приложение", {1}, {}))
     monkeypatch.setattr(service, "_build_matcher", lambda: service.TemplateMatcher())
     monkeypatch.setattr(service, "taxonomy_version", lambda: 1)
+    monkeypatch.setattr(service, "get_meta", lambda k, d=None: "0")
+    monkeypatch.setattr(service, "set_meta", lambda k, v: None)
     monkeypatch.setattr(service, "OllamaClient", FakeOllama)
     monkeypatch.setattr(service, "_get_articles", lambda tid: fake_articles)
 
@@ -457,3 +459,25 @@ def test_extract_multiple_articles_edge_cases(monkeypatch):
     assert len(saved_articles) == 3
     # Внешнее предупреждение срезано при сохранении
     assert saved_articles[2][5] == "Прошу прислать чек"
+
+
+def test_process_batch_honors_stop_flag(monkeypatch):
+    from datetime import datetime, timezone
+    from app.zammad_ai import service
+
+    rows = [{"id": i, "number": str(i), "title": "t",
+             "created_at": datetime(2026, 12, 1, tzinfo=timezone.utc), "emk": None}
+            for i in range(20)]
+    monkeypatch.setattr(service, "_taxonomy_text", lambda: ("[1] Кат", {1}, {}))
+    monkeypatch.setattr(service, "_build_matcher", lambda: service.TemplateMatcher())
+    monkeypatch.setattr(service, "taxonomy_version", lambda: 1)
+    monkeypatch.setattr(service, "_get_articles", lambda tid: [
+        {"sender": "Customer", "internal": False, "body_text": "вопрос", "created_at": datetime(2026, 12, 1, tzinfo=timezone.utc)}
+    ])
+    flags = {"stop_requested": "1"}
+    monkeypatch.setattr(service, "get_meta", lambda k, d=None: flags.get(k, d))
+    monkeypatch.setattr(service, "set_meta", lambda k, v: flags.__setitem__(k, v))
+    monkeypatch.setattr(service, "execute", lambda sql, p=None: rows if "SELECT t.* FROM" in sql else [])
+
+    res = service.process_batch(limit=0, dry_run=True)
+    assert res.get("stopped") is True

@@ -38,6 +38,7 @@ class ProcessResponse(BaseModel):
     duplicates: int
     errors: int
     dry_run: bool
+    stopped: bool = False
 
 
 class SyncRequest(BaseModel):
@@ -54,6 +55,7 @@ class SyncResponse(BaseModel):
     updated: int
     tags_added: int
     dry_run: bool
+    stopped: bool = False
     errors: int
 
 

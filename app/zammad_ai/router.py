@@ -9,7 +9,7 @@ from app.auth.schemas import User
 from app.config.settings import settings
 from app.zammad_ai import service
 from app.zammad_ai.lock import pipeline_lock
-from app.zammad_ai.db import execute, init_schema, q, taxonomy_version
+from app.zammad_ai.db import execute, init_schema, q, set_meta, taxonomy_version
 from app.zammad_ai.schemas import (
     ExtractRequest,
     ExtractResponse,
@@ -70,6 +70,17 @@ async def process_pipeline(
             payload.ignore_subjects,
             payload.since_date,
         )
+
+
+
+@router.post("/stop")
+async def stop_pipeline(
+    _: User = Depends(require_pipeline_access),
+) -> dict:
+    """Запрашивает мягкую остановку текущего прогона process без рестарта контейнера."""
+    await run_in_threadpool(init_schema)
+    await run_in_threadpool(set_meta, "stop_requested", "1")
+    return {"stop_requested": True}
 
 
 @router.post("/sync-zammad", response_model=SyncResponse)
