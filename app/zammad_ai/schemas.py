@@ -98,6 +98,10 @@ class ReviewProposalsRequest(BaseModel):
     dry_run: bool = False
     limit: int = Field(0, ge=0, description="0 = без лимита")
     llm_delay: float | None = Field(None, ge=0)
+    cluster_sample: int = Field(
+        450, ge=0,
+        description="Сколько тикетов хвоста «Прочее» кластеризовать (0 — не кластеризовать)",
+    )
 
 
 class ReviewProposalsResponse(BaseModel):
@@ -109,6 +113,7 @@ class ReviewProposalsResponse(BaseModel):
     tickets_updated: int
     dry_run: bool
     changes: list[dict]
+    cluster: dict | None = None
 
 
 class StatusResponse(BaseModel):

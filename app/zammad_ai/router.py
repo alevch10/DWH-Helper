@@ -142,7 +142,8 @@ async def review_proposals(
     with pipeline_lock("taxonomy"):
         await run_in_threadpool(init_schema)
         return await run_in_threadpool(
-            service.review_proposals, p.min_count, p.dry_run, p.limit, p.llm_delay
+            service.review_proposals,
+            p.min_count, p.dry_run, p.limit, p.llm_delay, None, None, p.cluster_sample,
         )
 
 

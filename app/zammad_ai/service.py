@@ -28,6 +28,7 @@ from app.zammad_ai.text_utils import (
     strip_external_warning,
 )
 from app.zammad_ai.zammad import ZammadClient
+from app.zammad_ai.taxonomy import ISSUE_SCHEMA
 
 logger = get_logger(__name__)
 
@@ -568,6 +569,8 @@ def backfill_exam_subcategory(
 
 PROPOSALS_PER_LLM_CALL = 15
 AUTO_REVIEW_LIMIT = 30  # тем за один прогон process — хвост добирается следующими прогонами
+AUTO_CLUSTER_SAMPLE = 150  # тикетов хвоста «Прочее» за один прогон process
+CLUSTER_MIN_TICKETS = 3  # мин. вхождений темы в выборке, чтобы рассматривать её
 
 PROPOSAL_REVIEW_SCHEMA = {
     "type": "object",
@@ -750,6 +753,137 @@ def _apply_proposal_decisions(decisions: list[dict], dry_run: bool) -> dict:
     return {"counters": counters, "applied": applied}
 
 
+def _sample_uncategorized_llm(sample_size: int) -> list[dict]:
+    """Случайная выборка классифицированных LLM, но не размещённых по категориям тикетов."""
+    return execute(
+        f"""SELECT cl.ticket_id, cl.issue_summary, cl.problem
+            FROM {q("classifications")} cl
+            JOIN {q("tickets")} t ON t.id = cl.ticket_id
+            WHERE cl.category_id IS NULL
+              AND cl.handled_by = 'llm'
+              AND NOT t.is_spam AND NOT t.is_tech AND NOT t.is_duplicate
+            ORDER BY random() LIMIT %s""",
+        (sample_size,),
+    )
+
+
+def _extract_themes(client: OllamaClient, rows: list[dict]) -> dict[str, dict]:
+    """LLM формулирует суть каждого обращения фразой; агрегация фраз в темы."""
+    themes: dict[str, dict] = {}
+    for i in range(0, len(rows), PROPOSALS_PER_LLM_CALL):
+        batch = rows[i : i + PROPOSALS_PER_LLM_CALL]
+        text = "\n\n".join(
+            f"=== {r['ticket_id']} ===\n{(r.get('issue_summary') or r.get('problem') or '').strip()}"
+            for r in batch
+        )
+        if not text.strip():
+            continue
+        resp = client.chat(
+            system="Ты — аналитик поддержки. Сформулируй суть проблемы клиента в каждом "
+            "обращении одной короткой фразой (до 12 слов).",
+            user=text,
+            schema=ISSUE_SCHEMA,
+        )
+        for item in resp.get("issues") or []:
+            tid, phrase = item.get("ticket_id"), (item.get("issue") or "").strip()
+            if not tid or not phrase:
+                continue
+            key = phrase.lower()
+            entry = themes.setdefault(key, {"name": phrase, "tickets": [], "samples": []})
+            entry["tickets"].append(tid)
+            if len(entry["samples"]) < 3:
+                entry["samples"].append(phrase)
+    return themes
+
+
+def _repoint_tickets(ticket_ids: list[int], target: dict) -> None:
+    cat_id = target["parent_id"] or target["id"]
+    sub_id = target["id"] if target["parent_id"] else None
+    execute(
+        f"""UPDATE {q("classifications")} SET
+            category_id = %s, subcategory_id = %s, proposed_new = NULL
+            WHERE ticket_id = ANY(%s) AND category_id IS NULL""",
+        (cat_id, sub_id, list(ticket_ids)),
+    )
+
+
+def _apply_cluster_decisions(
+    decisions: list[dict], themes: dict[str, dict], dry_run: bool
+) -> dict:
+    counters = {"created": 0, "merged": 0, "rejected": 0, "skipped": 0, "tickets_updated": 0}
+    created_lower: set[str] = set()
+    applied: list[dict] = []
+    by_key = {k: t for k, t in themes.items()}
+    for d in decisions:
+        name = (d.get("name") or "").strip()
+        action = d.get("action")
+        theme = by_key.get(name.lower())
+        if theme is None or action not in ("create", "merge", "reject"):
+            counters["skipped"] += 1
+            continue
+        if action == "reject":
+            counters["rejected"] += 1  # тикеты остаются неклассифицированными
+            continue
+        target = _resolve_decision_target(d, created_lower, dry_run)
+        if target is None:
+            counters["skipped"] += 1
+            continue
+        if target["created"]:
+            counters["created"] += 1
+            created_lower.add(target["name"].lower())
+        else:
+            counters["merged"] += 1
+        if not dry_run:
+            _repoint_tickets(theme["tickets"], target)
+        counters["tickets_updated"] += len(theme["tickets"])
+        applied.append({
+            "theme": theme["name"], "action": action,
+            "category": target["name"], "tickets": len(theme["tickets"]),
+        })
+    return {"counters": counters, "applied": applied}
+
+
+def _cluster_uncategorized(
+    client: OllamaClient, tax_text: str, sample_size: int, dry_run: bool
+) -> dict:
+    """Кластеризация хвоста «Прочее (требует разметки)» в темы таксономии."""
+    rows = _sample_uncategorized_llm(sample_size)
+    result = {
+        "sampled": len(rows), "themes": 0, "created": 0, "merged": 0,
+        "rejected": 0, "skipped": 0, "tickets_updated": 0, "changes": [],
+    }
+    if not rows:
+        return result
+    themes = _extract_themes(client, rows)
+    eligible = {k: t for k, t in themes.items() if len(t["tickets"]) >= CLUSTER_MIN_TICKETS}
+    proposals = [
+        {"name": t["name"], "description": None, "tickets": len(t["tickets"]), "samples": t["samples"]}
+        for t in eligible.values()
+    ]
+    result["themes"] = len(proposals)
+    if not proposals:
+        return result
+    for i in range(0, len(proposals), PROPOSALS_PER_LLM_CALL):
+        batch = proposals[i : i + PROPOSALS_PER_LLM_CALL]
+        try:
+            decisions = _review_proposal_batch(client, tax_text, batch)
+        except Exception as e:
+            logger.error("Кластеризация хвоста (батч %d): %s",
+                         i // PROPOSALS_PER_LLM_CALL, e)
+            continue
+        outcome = _apply_cluster_decisions(decisions, eligible, dry_run)
+        for k in ("created", "merged", "rejected", "skipped", "tickets_updated"):
+            result[k] += outcome["counters"][k]
+        result["changes"].extend(outcome["applied"])
+    result["changes"] = result["changes"][:50]
+    logger.info(
+        "Кластеризация хвоста: выборка %d, тем %d, создано %d, слито %d, тикетов %d",
+        result["sampled"], result["themes"], result["created"],
+        result["merged"], result["tickets_updated"],
+    )
+    return result
+
+
 def review_proposals(
     min_count: int = 1,
     dry_run: bool = False,
@@ -757,8 +891,9 @@ def review_proposals(
     llm_delay: float | None = None,
     client: OllamaClient | None = None,
     ocfg=None,
+    cluster_sample: int = 0,
 ) -> dict:
-    """Разбор накопленных предложений новых тем: create/merge/reject + переразметка тикетов."""
+    """Разбор накопленных предложений новых тем + опционально кластеризация хвоста «Прочее»."""
     if ocfg is None:
         ocfg = settings.ollama.model_copy()
         if llm_delay is not None:
@@ -769,8 +904,6 @@ def review_proposals(
         "reviewed": len(proposals), "created": 0, "merged": 0, "rejected": 0,
         "skipped": 0, "tickets_updated": 0, "dry_run": dry_run, "changes": [],
     }
-    if not proposals:
-        return result
 
     tax_text, _, _ = _taxonomy_text()
     if client is None:
@@ -788,12 +921,19 @@ def review_proposals(
             result[k] += outcome["counters"][k]
         result["changes"].extend(outcome["applied"])
 
-    if result["created"] and not dry_run:
+    created_total = result["created"]
+    if cluster_sample and cluster_sample > 0:
+        cluster = _cluster_uncategorized(client, tax_text, cluster_sample, dry_run)
+        result["cluster"] = cluster
+        created_total += cluster["created"]
+
+    if created_total and not dry_run:
         version = bump_version()
         execute(
             f"INSERT INTO {q('taxonomy_log')} (version, action, details) VALUES (%s, %s, %s)",
             (version, "proposals_applied", Json({
                 "created": result["created"], "merged": result["merged"],
+                "cluster_created": (result.get("cluster") or {}).get("created", 0),
                 "tickets_updated": result["tickets_updated"],
             })),
         )
@@ -1118,11 +1258,17 @@ def process_batch(
                 limit=AUTO_REVIEW_LIMIT,
                 client=client,
                 ocfg=ocfg,
+                cluster_sample=AUTO_CLUSTER_SAMPLE,
             )
             stats["taxonomy_growth"] = {
                 k: growth[k]
                 for k in ("reviewed", "created", "merged", "rejected", "tickets_updated")
             }
+            if growth.get("cluster"):
+                stats["taxonomy_growth"]["cluster"] = {
+                    k: growth["cluster"][k]
+                    for k in ("sampled", "themes", "created", "merged", "tickets_updated")
+                }
         except Exception as e:
             logger.error("Авторасширение таксономии по предложениям: %s", e)
             stats["taxonomy_growth"] = {"error": str(e)[:300]}

@@ -756,9 +756,68 @@ def test_process_batch_runs_auto_review_at_end(monkeypatch):
     assert len(calls) == 1
     assert calls[0]["min_count"] == 5
     assert calls[0]["limit"] == service.AUTO_REVIEW_LIMIT
+    assert calls[0]["cluster_sample"] == service.AUTO_CLUSTER_SAMPLE
     assert stats["taxonomy_growth"] == {"reviewed": 4, "created": 1, "merged": 2,
                                         "rejected": 1, "tickets_updated": 10}
 
     calls.clear()
     service.process_batch(limit=5, dry_run=True)
     assert calls == []  # в dry-run авторасширение не запускается
+
+
+def test_review_proposals_clusters_uncategorized_tail(monkeypatch):
+    from app.zammad_ai import service
+
+    class ClusterOllama:
+        def __init__(self, *a, **kw):
+            pass
+
+        def chat(self, system=None, user=None, schema=None, **kw):
+            if schema is service.ISSUE_SCHEMA:  # извлечение фраз из выборки
+                return {"issues": [
+                    {"ticket_id": 1, "issue": "Не приходят пуш-уведомления"},
+                    {"ticket_id": 2, "issue": "Не приходят пуш-уведомления"},
+                    {"ticket_id": 3, "issue": "Не приходят пуш-уведомления"},
+                    {"ticket_id": 4, "issue": "Разовый странный вопрос"},
+                ]}
+            return {"decisions": [  # обзор сгруппированных тем
+                {"name": "Не приходят пуш-уведомления", "action": "create",
+                 "category_name": "Push-уведомления приложения", "parent": None},
+                {"name": "Разовый странный вопрос", "action": "create", "category_name": "Мусор"},
+            ]}
+
+    sampled = [
+        {"ticket_id": 1, "issue_summary": "Нет пушей", "problem": None},
+        {"ticket_id": 2, "issue_summary": "Нет пушей", "problem": None},
+        {"ticket_id": 3, "issue_summary": "Нет пушей", "problem": None},
+        {"ticket_id": 4, "issue_summary": "Странное", "problem": None},
+    ]
+    inserts, updates = [], []
+
+    def fake_execute(sql, params=None):
+        if "ORDER BY random()" in sql:  # выборка хвоста «Прочее»
+            return sampled
+        if sql.strip().startswith("SELECT id, name, parent_id FROM"):
+            return []
+        if "INSERT INTO" in sql:
+            inserts.append(params)
+            return [{"id": 9}]
+        if sql.strip().startswith("UPDATE"):
+            updates.append(params)
+        return []
+
+    monkeypatch.setattr(service, "execute", fake_execute)
+    monkeypatch.setattr(service, "_taxonomy_text", lambda: ("[1] Результаты", {1}, {}))
+    monkeypatch.setattr(service, "taxonomy_version", lambda: 3)
+    monkeypatch.setattr(service, "bump_version", lambda: 4)
+    monkeypatch.setattr(service, "CLUSTER_MIN_TICKETS", 2)
+
+    res = service.review_proposals(min_count=1, client=ClusterOllama(), cluster_sample=4)
+
+    cluster = res["cluster"]
+    # «Разовый странный вопрос» (1 вхождение < min 2) отсёкся до LLM-решений
+    assert cluster["sampled"] == 4 and cluster["themes"] == 1
+    assert cluster["created"] == 1 and cluster["tickets_updated"] == 3
+    assert inserts[0][0] == "Push-уведомления приложения"
+    assert updates and updates[0][:2] == (9, None)  # верхнеуровневая категория
+    assert sorted(updates[0][2]) == [1, 2, 3]  # пакетный UPDATE по списку тикетов
