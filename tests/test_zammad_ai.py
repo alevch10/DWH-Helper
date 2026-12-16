@@ -821,3 +821,81 @@ def test_review_proposals_clusters_uncategorized_tail(monkeypatch):
     assert inserts[0][0] == "Push-уведомления приложения"
     assert updates and updates[0][:2] == (9, None)  # верхнеуровневая категория
     assert sorted(updates[0][2]) == [1, 2, 3]  # пакетный UPDATE по списку тикетов
+
+
+def test_exam_subject_branch_classifies_non_template_form(monkeypatch):
+    """Субъект формы «Запрос отправки … по email», но тело не по шаблону → детерминированно в тему."""
+    from datetime import datetime, timezone
+    from app.zammad_ai import service
+
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    rows = [
+        {"id": 200, "number": "2", "title": "Запрос отправки заключения врача по email",
+         "created_at": now, "updated_at": now, "emk": None},
+        {"id": 201, "number": "3", "title": "Запрос отправки анализа по email ",
+         "created_at": now, "updated_at": now, "emk": None},
+    ]
+    bodies = {
+        200: [{"sender": "Customer", "internal": False,
+               "body_text": "Прошу прислать заключение терапевта", "created_at": now}],
+        201: [
+            {"sender": "Customer", "internal": False,
+             "body_text": "Пришлите анализ", "created_at": now},
+            {"sender": "Agent", "internal": False,
+             "body_text": "Здравствуйте! Направили на почту.", "created_at": now},
+        ],
+    }
+
+    monkeypatch.setattr(service, "_taxonomy_text", lambda: ("[1] Результаты", {1}, {}))
+    monkeypatch.setattr(service, "_build_matcher", lambda: service.TemplateMatcher())
+    monkeypatch.setattr(service, "taxonomy_version", lambda: 1)
+    monkeypatch.setattr(service, "get_meta", lambda k, d=None: "0")
+    monkeypatch.setattr(service, "set_meta", lambda k, v: None)
+    monkeypatch.setattr(service, "_get_articles", lambda tid: bodies[tid])
+    monkeypatch.setattr(service, "_resolve_exam_topic", lambda valid: (1, 7))
+    monkeypatch.setattr(
+        service, "execute", lambda sql, p=None: rows if "SELECT t.* FROM" in sql else []
+    )
+
+    saved = []
+    monkeypatch.setattr(service, "_save_classification", lambda tid, res, *a: saved.append(res))
+
+    stats = service.process_batch(limit=5, dry_run=False, llm_delay=0)
+    assert stats["by_regex"] == 2
+    assert saved[0]["category_id"] == 1 and saved[0]["subcategory_id"] == 7
+    assert saved[0]["exam_name"] is None
+    assert saved[0]["resolved"] is False   # без ответа оператора
+    assert saved[1]["resolved"] is True    # оператор ответил
+    assert "Запрос отправки" in saved[0]["problem"]
+
+
+def test_backfill_repoints_rule_exam_subjects(monkeypatch):
+    from app.zammad_ai import service
+
+    rule_rows = [
+        {"ticket_id": 11, "title": "Запрос отправки анализа по email"},
+        {"ticket_id": 12, "title": "Запрос отправки заключения врача по email"},
+        {"ticket_id": 13, "title": "Обратная связь по функционалу FAQ"},
+    ]
+    updates = []
+
+    def fake_execute(sql, params=None):
+        if "sc.parent_id IS NOT NULL" in sql:
+            return [{"id": 7}]
+        if sql.strip().startswith("SELECT parent_id FROM"):
+            return [{"parent_id": 1}]
+        if "cl.handled_by = 'rule'" in sql:  # rule-проход бэкфилла
+            return rule_rows
+        if "cl.handled_by = 'regex'" in sql or "SELECT cl.ticket_id, cl.subcategory_id" in sql:
+            return []
+        if sql.strip().startswith("UPDATE"):
+            updates.append(params)
+        return []
+
+    monkeypatch.setattr(service, "execute", fake_execute)
+    monkeypatch.setattr(service, "_find_results_category_id", lambda: 1)
+
+    res = service.backfill_exam_subcategory()
+    # FAQ не тронули — только субъекты «Запрос отправки … по email»
+    assert res["rule_updated"] == 2
+    assert updates and updates[-1] == (1, 7, [11, 12])

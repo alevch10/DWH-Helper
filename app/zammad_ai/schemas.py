@@ -88,6 +88,7 @@ class BackfillRequest(BaseModel):
 class BackfillResponse(BaseModel):
     updated: int
     resolved_updated: int
+    rule_updated: int = 0
     subcategory_id: int | None
     skipped: bool
     dry_run: bool

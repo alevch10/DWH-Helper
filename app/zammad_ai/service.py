@@ -12,6 +12,7 @@ from app.zammad_ai.db import execute, get_meta, q, set_meta, taxonomy_version, b
 from app.bitrix.client import send_notification
 from app.ollama.client import OllamaClient
 from app.zammad_ai.rules import (
+    EXAM_REQUEST_TITLE_RE,
     TemplateMatcher,
     is_digital_product,
     is_spam_message,
@@ -553,12 +554,37 @@ def backfill_exam_subcategory(
             (parent_id, r["subcategory_id"] or sub_id,
              agent_replied if need_res else r["resolved"], r["ticket_id"]),
         )
+
+    # Проход 2: rule-тикеты с субъектом «Запрос отправки … по email» (тело не по шаблону).
+    # resolved у них уже true — достаточно проставить тему одним пакетным UPDATE.
+    rule_rows = execute(
+        f"""SELECT cl.ticket_id, t.title
+            FROM {q("classifications")} cl
+            JOIN {q("tickets")} t ON t.id = cl.ticket_id
+            WHERE cl.handled_by = 'rule' AND cl.category_id IS NULL
+            ORDER BY cl.ticket_id {limit_clause}""",
+        params,
+    )
+    exam_ids = [
+        r["ticket_id"] for r in rule_rows
+        if EXAM_REQUEST_TITLE_RE.match((r["title"] or "").strip())
+    ]
+    rule_updated = len(exam_ids)
+    if exam_ids and not dry_run:
+        execute(
+            f"""UPDATE {q("classifications")} cl
+                SET category_id = %s, subcategory_id = %s, proposed_new = NULL
+                WHERE cl.ticket_id = ANY(%s)""",
+            (parent_id, sub_id, exam_ids),
+        )
+
     logger.info(
-        "Backfill: %d regex-классификаций обновлено (resolved: %d), подкатегория #%s",
-        updated, resolved_updated, sub_id,
+        "Backfill: %d regex-классификаций обновлено (resolved: %d), rule-тикетов: %d, подкатегория #%s",
+        updated, resolved_updated, rule_updated, sub_id,
     )
     return {
         "updated": updated, "resolved_updated": resolved_updated,
+        "rule_updated": rule_updated,
         "subcategory_id": sub_id, "skipped": False, "dry_run": dry_run,
     }
 
@@ -1159,6 +1185,31 @@ def process_batch(
                             "issue_summary": f"Клиент просит направить результаты обследования "
                             f"«{exam_req['exam']}» от {exam_req['exam_date']} на email",
                             "exam_name": exam_req["exam"],
+                            "clarifying_questions": [],
+                            "operator_answer_summary": "",
+                            "resolved": has_agent_reply(articles),
+                        },
+                        valid_cats,
+                        sub_to_parent,
+                        version,
+                        "regex",
+                    )
+                continue
+
+            # Форма «Запрос отправки … по email» по субъекту, но тело не по шаблону
+            # (старые версии формы, переписка) — тема однозначная, LLM не нужна
+            if EXAM_REQUEST_TITLE_RE.match((t["title"] or "").strip()):
+                stats["by_regex"] += 1
+                if not dry_run:
+                    cat_ref, sub_ref = _resolve_exam_topic(valid_cats)
+                    _save_classification(
+                        tid,
+                        {
+                            "category_id": cat_ref,
+                            "subcategory_id": sub_ref,
+                            "problem": "Запрос отправки результатов по email",
+                            "issue_summary": (t["title"] or "").strip()[:250],
+                            "exam_name": None,
                             "clarifying_questions": [],
                             "operator_answer_summary": "",
                             "resolved": has_agent_reply(articles),

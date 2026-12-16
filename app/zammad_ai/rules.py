@@ -37,7 +37,7 @@ DIGITAL_PRODUCTS_RE = re.compile(
 
 
 EXAM_REQUEST_TITLE_RE = re.compile(
-    r"^Запрос отправки (?:обследования|анализа) по email$", re.I
+    r"^Запрос отправки (?:обследования|анализа|заключения врача) по email$", re.I
 )
 
 EXAM_REQUEST_RE = re.compile(
