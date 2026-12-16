@@ -11,6 +11,7 @@ from app.etl.router import router as etl_router
 from app.yandex_metrika.router import router as yandex_metrika_router
 from app.data_scout.router import router as data_scout_router
 from app.zammad_ai.router import router as zammad_ai_router
+from app.knowledge_base.router import router as knowledge_base_router
 from app.db.repository import close_repository
 
 configure_logging(level=settings.logging.level)
@@ -44,6 +45,9 @@ app.include_router(
 )
 app.include_router(data_scout_router, prefix="/scout", tags=["Scout"])
 app.include_router(zammad_ai_router, prefix="/zammad-ai", tags=["Zammad AI"])
+app.include_router(
+    knowledge_base_router, prefix="/kb", tags=["Knowledge Base"]
+)
 app.include_router(etl_router, prefix="/etl", tags=["ETL"])
 app.include_router(db_router, prefix="/db", tags=["DB"])
 app.include_router(s3_router, prefix="/s3", tags=["S3"])

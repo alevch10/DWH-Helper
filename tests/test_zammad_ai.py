@@ -481,3 +481,284 @@ def test_process_batch_honors_stop_flag(monkeypatch):
 
     res = service.process_batch(limit=0, dry_run=True)
     assert res.get("stopped") is True
+
+
+def test_exam_regex_branch_goes_to_email_subcategory(monkeypatch):
+    from datetime import datetime, timezone
+    from app.zammad_ai import service
+
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    body = (
+        'Текст обращения: Прошу выслать обследование "Биопсия при эндоскопии" от "01/12/2026" '
+        'выполненное для "Гордеева Екатерина Федоровна", город "Санкт-Петербург", '
+        'ID "34a07f83-139d-429f-8648-de36de2e84d1"'
+    )
+    rows = [
+        {"id": 100, "number": "22541000", "title": "Запрос отправки обследования по email",
+         "created_at": now, "updated_at": now,
+         "emk": "34a07f83-139d-429f-8648-de36de2e84d1"},
+        {"id": 101, "number": "22541001", "title": "Запрос отправки анализа по email",
+         "created_at": now, "updated_at": now,
+         "emk": "34a07f83-139d-429f-8648-de36de2e84d1"},
+    ]
+    bodies = {
+        # тикет 100: клиент только отправил форму — оператор не отвечал
+        100: [{"sender": "Customer", "internal": False, "body_text": body, "created_at": now}],
+        # тикет 101: оператор ответил — resolved
+        101: [
+            {"sender": "Customer", "internal": False, "body_text": body, "created_at": now},
+            {"sender": "Agent", "internal": False,
+             "body_text": "Здравствуйте! Направили результаты на вашу почту.", "created_at": now},
+        ],
+    }
+
+    monkeypatch.setattr(service, "_taxonomy_text", lambda: ("[1] Результаты", {1}, {}))
+    monkeypatch.setattr(service, "_build_matcher", lambda: service.TemplateMatcher())
+    monkeypatch.setattr(service, "taxonomy_version", lambda: 1)
+    monkeypatch.setattr(service, "get_meta", lambda k, d=None: "0")
+    monkeypatch.setattr(service, "set_meta", lambda k, v: None)
+    monkeypatch.setattr(service, "_get_articles", lambda tid: bodies[tid])
+    monkeypatch.setattr(service, "_check_exam_duplicate", lambda *a: None)
+    monkeypatch.setattr(service, "_resolve_exam_topic", lambda valid: (1, 7))
+    monkeypatch.setattr(
+        service, "execute", lambda sql, p=None: rows if "SELECT t.* FROM" in sql else []
+    )
+
+    saved = []
+    monkeypatch.setattr(service, "_save_classification", lambda tid, res, *a: saved.append(res))
+
+    stats = service.process_batch(limit=5, dry_run=False, llm_delay=0)
+    assert stats["by_regex"] == 2
+    assert saved[0]["category_id"] == 1
+    assert saved[0]["subcategory_id"] == 7
+    assert saved[0]["exam_name"] == "Биопсия при эндоскопии"
+    assert saved[0]["resolved"] is False  # без ответа оператора
+    assert saved[1]["resolved"] is True   # оператор ответил
+
+
+def test_has_agent_reply_ignores_internal_and_auto():
+    from app.zammad_ai.text_utils import has_agent_reply
+
+    auto = (
+        "Здравствуйте!\nБлагодарим вас за обращение!\nЭто автоматический ответ, "
+        "чтобы вы знали, что мы получили ваше письмо."
+    )
+    arts = [
+        _art("Agent", auto, 1),
+        _art("Agent", "внутренняя заметка", 2, internal=True),
+    ]
+    assert has_agent_reply(arts) is False
+    arts.append(_art("Agent", "Направили результаты на вашу почту.", 3))
+    assert has_agent_reply(arts) is True
+
+
+def test_resolve_exam_topic_creates_then_finds(monkeypatch):
+    from app.zammad_ai import service
+
+    calls = {"select": 0}
+    inserts = []
+
+    def fake_execute(sql, params=None):
+        if "sc.parent_id IS NOT NULL" in sql:  # поиск подкатегории
+            calls["select"] += 1
+            return [{"id": 7}] if calls["select"] > 1 else []
+        if "INSERT INTO" in sql:
+            inserts.append(params)
+            return [{"id": 9}]
+        if sql.strip().startswith("SELECT parent_id"):
+            return [{"parent_id": 1}]
+        return []
+
+    monkeypatch.setattr(service, "execute", fake_execute)
+    monkeypatch.setattr(service, "_find_results_category_id", lambda: 1)
+    monkeypatch.setattr(service, "taxonomy_version", lambda: 3)
+
+    assert service._resolve_exam_topic({1}) == (1, 9)  # создали
+    assert inserts[0][:4] == (
+        service.EXAM_SUBCATEGORY_NAME,
+        "Клиент просит направить результаты обследования или анализа на электронную почту",
+        1,
+        3,
+    )
+    assert service._resolve_exam_topic({1}) == (1, 7)  # нашли существующую
+
+    # Фолбэк без категории результатов: детерминированный минимальный id, без подкатегории
+    monkeypatch.setattr(service, "_find_results_category_id", lambda: None)
+    monkeypatch.setattr(service, "_find_exam_subcategory_id", lambda: None)
+    assert service._resolve_exam_topic({1, 5}) == (1, None)
+    assert service._ensure_exam_subcategory(None) is None  # без родителя не создаём
+
+
+def test_backfill_exam_subcategory(monkeypatch):
+    from app.zammad_ai import service
+
+    articles_by_id = {
+        11: [{"sender": "Agent", "internal": False,
+              "body_text": "Здравствуйте! Направили результаты на вашу почту.", "created_at": None}],
+        12: [{"sender": "Customer", "internal": False, "body_text": "только форма", "created_at": None}],
+    }
+    updates = []
+
+    def fake_execute(sql, params=None):
+        if "sc.parent_id IS NOT NULL" in sql:
+            return [{"id": 7}]
+        if sql.strip().startswith("SELECT parent_id"):
+            return [{"parent_id": 1}]
+        if sql.strip().startswith("SELECT cl.ticket_id, cl.subcategory_id, cl.resolved"):
+            return [
+                {"ticket_id": 11, "subcategory_id": None, "resolved": False},
+                {"ticket_id": 12, "subcategory_id": None, "resolved": False},
+            ]
+        if sql.strip().startswith("UPDATE"):
+            updates.append(params)
+        return []
+
+    monkeypatch.setattr(service, "execute", fake_execute)
+    monkeypatch.setattr(service, "_get_articles", lambda tid: articles_by_id[tid])
+
+    res = service.backfill_exam_subcategory()
+    assert res["updated"] == 2
+    assert res["resolved_updated"] == 1  # resolved только там, где оператор ответил
+    assert res["subcategory_id"] == 7 and res["skipped"] is False and res["dry_run"] is False
+    assert updates == [(1, 7, True, 11), (1, 7, False, 12)]
+
+    dry = service.backfill_exam_subcategory(dry_run=True)
+    assert dry["updated"] == 2 and dry["dry_run"] is True
+    assert len(updates) == 2  # dry-run ничего не пишет
+
+
+class _FakeReviewOllama:
+    def __init__(self, *a, **kw):
+        pass
+
+    def chat(self, **kw):
+        return {
+            "decisions": [
+                {"name": "Оплата ДМС онлайн", "action": "create",
+                 "category_name": "Оплата через ДМС",
+                 "description": "Оплата услуг по полису ДМС", "parent": "Результаты"},
+                {"name": "Вопросы по ЭЛН", "action": "merge", "target_name": "ЭЛН"},
+                {"name": "Спам-рассылки", "action": "reject"},
+            ]
+        }
+
+
+def test_review_proposals_creates_merges_rejects(monkeypatch):
+    from app.zammad_ai import service
+
+    proposals = [
+        {"name": "Оплата ДМС онлайн", "description": "оплата по ДМС", "tickets": 40,
+         "samples": ["Не могу оплатить по ДМС"]},
+        {"name": "Вопросы по ЭЛН", "description": "электронные больничные", "tickets": 12,
+         "samples": []},
+        {"name": "Спам-рассылки", "description": "мусор", "tickets": 8, "samples": []},
+    ]
+    counts = {"Оплата ДМС онлайн": 40, "Вопросы по ЭЛН": 12, "Спам-рассылки": 8}
+    inserts, updates = [], []
+
+    def fake_execute(sql, params=None):
+        if "GROUP BY proposed_new->>'name'" in sql:  # группировка тикетов по темам
+            return proposals
+        if "count(*)::int AS c FROM" in sql:  # число тикетов предложения
+            return [{"c": counts.get(params[0], 0)}]
+        if sql.strip().startswith("SELECT id, name, parent_id FROM"):  # поиск категории по имени
+            name = params[0].lower()
+            if "результаты" in name:
+                return [{"id": 1, "name": "Результаты", "parent_id": None}]
+            if "элн" in name:
+                return [{"id": 3, "name": "ЭЛН", "parent_id": None}]
+            return []
+        if "INSERT INTO" in sql:
+            inserts.append(params)
+            return [{"id": 8}]
+        if sql.strip().startswith("UPDATE"):
+            updates.append((sql, params))
+        return []
+
+    monkeypatch.setattr(service, "execute", fake_execute)
+    monkeypatch.setattr(service, "_taxonomy_text", lambda: ("[1] Результаты", {1}, {}))
+    monkeypatch.setattr(service, "taxonomy_version", lambda: 3)
+    monkeypatch.setattr(service, "bump_version", lambda: 4)
+
+    res = service.review_proposals(min_count=1, client=_FakeReviewOllama())
+
+    # 12k тикетов → 3 темы → 1 вызов LLM; тикеты переписаны пакетно
+    assert res["reviewed"] == 3
+    assert res["created"] == 1 and res["merged"] == 1 and res["rejected"] == 1
+    assert res["tickets_updated"] == 60
+    # create: узел создан под родителем «Результаты», тикеты направлены в (parent, sub)
+    assert inserts[0][:4] == ("Оплата через ДМС", "Оплата услуг по полису ДМС", 1, 3)
+    assert (1, 8, "Оплата ДМС онлайн") in [u[1] for u in updates]
+    # merge: тикеты переписаны на существующую категорию ЭЛН без создания узла
+    assert (3, None, "Вопросы по ЭЛН") in [u[1] for u in updates]
+    # reject: предложение очищено
+    clear = [u for u in updates if "proposed_new = NULL" in u[0] and u[1] == ("Спам-рассылки",)]
+    assert len(clear) == 1
+
+
+def test_review_proposals_dry_run_writes_nothing(monkeypatch):
+    from app.zammad_ai import service
+
+    monkeypatch.setattr(service, "_aggregate_proposals", lambda mc, lim=0: [
+        {"name": "Новая тема", "description": "x", "tickets": 10, "samples": []}
+    ])
+    monkeypatch.setattr(service, "_taxonomy_text", lambda: ("[1] Кат", {1}, {}))
+
+    def fake_execute(sql, params=None):
+        if "count(*)::int AS c FROM" in sql:
+            return [{"c": 10}]
+        if sql.strip().startswith("SELECT id, name, parent_id FROM"):
+            return []
+        if "INSERT INTO" in sql or sql.strip().startswith("UPDATE"):
+            raise AssertionError("dry_run не должен ничего писать")
+        return []
+
+    class SingleDecisionOllama:
+        def __init__(self, *a, **kw):
+            pass
+
+        def chat(self, **kw):
+            return {"decisions": [
+                {"name": "Новая тема", "action": "create", "category_name": "Новая тема"}
+            ]}
+
+    monkeypatch.setattr(service, "execute", fake_execute)
+    res = service.review_proposals(min_count=1, dry_run=True, client=SingleDecisionOllama())
+    assert res["dry_run"] is True and res["created"] == 1 and res["tickets_updated"] == 10
+
+
+def test_process_batch_runs_auto_review_at_end(monkeypatch):
+    from datetime import datetime, timezone
+    from app.zammad_ai import service
+
+    rows = [{"id": i, "number": str(i), "title": "t",
+             "created_at": datetime(2026, 12, 1, tzinfo=timezone.utc), "emk": None}
+            for i in range(3)]
+    calls = []
+
+    def fake_review(**kwargs):
+        calls.append(kwargs)
+        return {"reviewed": 4, "created": 1, "merged": 2, "rejected": 1,
+                "skipped": 0, "tickets_updated": 10, "dry_run": False, "changes": []}
+
+    monkeypatch.setattr(service, "review_proposals", fake_review)
+    monkeypatch.setattr(service, "_taxonomy_text", lambda: ("[1] Кат", {1}, {}))
+    monkeypatch.setattr(service, "_build_matcher", lambda: service.TemplateMatcher())
+    monkeypatch.setattr(service, "taxonomy_version", lambda: 1)
+    monkeypatch.setattr(service, "get_meta", lambda k, d=None: "0")
+    monkeypatch.setattr(service, "set_meta", lambda k, v: None)
+    # пустые переписки — тикеты пропускаются, до LLM не доходит
+    monkeypatch.setattr(service, "_get_articles", lambda tid: [])
+    monkeypatch.setattr(service, "execute", lambda sql, p=None: rows if "SELECT t.* FROM" in sql else [])
+    monkeypatch.setattr(service.settings.zammadai, "taxonomy_autogrow_min_count", 5)
+
+    stats = service.process_batch(limit=5, dry_run=False, llm_delay=0)
+    assert len(calls) == 1
+    assert calls[0]["min_count"] == 5
+    assert calls[0]["limit"] == service.AUTO_REVIEW_LIMIT
+    assert stats["taxonomy_growth"] == {"reviewed": 4, "created": 1, "merged": 2,
+                                        "rejected": 1, "tickets_updated": 10}
+
+    calls.clear()
+    service.process_batch(limit=5, dry_run=True)
+    assert calls == []  # в dry-run авторасширение не запускается

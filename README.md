@@ -54,6 +54,13 @@ app/
 │   ├── utils.py
 │   └── router.py          # POST /etl/transform/user-properties
 │
+├── knowledge_base/        # База знаний поддержки (markdown-документы по темам обращений)
+│   ├── db.py              # DDL таблицы kb_articles (схема zammad_ai)
+│   ├── markdown.py        # Сериализация статьи в markdown и обратно (round-trip)
+│   ├── service.py         # CRUD, коэффициент стандартности, этап update-docs (LLM-черновики)
+│   ├── schemas.py         # Pydantic-модели API
+│   └── router.py          # FastAPI-эндпоинты /kb/*
+│
 ├── ollama/                # Универсальный клиент LLM Ollama
 │   └── client.py          # OllamaClient с rate limiter (локальный или через БД)
 │
@@ -136,6 +143,13 @@ ZAMMADAI_DIGITAL_PRODUCTS_TAG=Вопрос по цифровым продукт�
 ZAMMADAI_TECH_MESSAGES_TAG=Технические сообщения
 ZAMMADAI_SPAM_TAG=spam
 ZAMMADAI_DUPLICATE_TAG=Дубликат
+# база знаний: покрытие ИИ и генерация документации
+ZAMMADAI_KB_COVERAGE_THRESHOLD=0.8
+ZAMMADAI_KB_MIN_BASIS=10
+ZAMMADAI_KB_SAMPLE_TICKETS=30
+ZAMMADAI_KB_UPDATE_LIMIT=5
+# авторасширение таксономии в конце /process: мин. число тикетов с предложением темы
+ZAMMADAI_TAXONOMY_AUTOGROW_MIN_COUNT=5
 
 # --- Bitrix24 alerts ---
 BITRIX_ALERTS_ENABLED=false

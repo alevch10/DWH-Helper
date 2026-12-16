@@ -11,12 +11,16 @@ from app.zammad_ai import service
 from app.zammad_ai.lock import pipeline_lock
 from app.zammad_ai.db import execute, init_schema, q, set_meta, taxonomy_version
 from app.zammad_ai.schemas import (
+    BackfillRequest,
+    BackfillResponse,
     ExtractRequest,
     ExtractResponse,
     MonitorRequest,
     MonitorResponse,
     ProcessRequest,
     ProcessResponse,
+    ReviewProposalsRequest,
+    ReviewProposalsResponse,
     StatusResponse,
     SyncRequest,
     SyncResponse,
@@ -124,6 +128,43 @@ async def build_taxonomy(
         return await run_in_threadpool(taxonomy.build_draft_taxonomy, sample_size)
 
 
+@router.post(
+    "/taxonomy/review-proposals",
+    response_model=ReviewProposalsResponse,
+    deprecated=True,
+    summary="[deprecated] Разбор накопленных предложений тем (авторасширение переехало в /process)",
+)
+async def review_proposals(
+    payload: ReviewProposalsRequest | None = None,
+    _: User | None = Depends(require_pipeline_access),
+) -> dict:
+    p = payload or ReviewProposalsRequest()
+    with pipeline_lock("taxonomy"):
+        await run_in_threadpool(init_schema)
+        return await run_in_threadpool(
+            service.review_proposals, p.min_count, p.dry_run, p.limit, p.llm_delay
+        )
+
+
+@router.post(
+    "/backfill-exam-subcategory",
+    response_model=BackfillResponse,
+    deprecated=True,
+    summary="[deprecated] Разовая доводка regex-разметки запросов результатов",
+)
+async def backfill_exam_subcategory(
+    payload: BackfillRequest | None = None,
+    _: User | None = Depends(require_pipeline_access),
+) -> dict:
+    """Проставляет подкатегорию «Запрос результатов на e-mail» regex-разметке без неё."""
+    p = payload or BackfillRequest()
+    with pipeline_lock("backfill_exam"):
+        await run_in_threadpool(init_schema)
+        return await run_in_threadpool(
+            service.backfill_exam_subcategory, p.dry_run, p.fix_resolved, p.limit
+        )
+
+
 @router.get("/status", response_model=StatusResponse)
 async def status_pipeline(
     _: User | None = Depends(require_pipeline_access),
@@ -139,7 +180,10 @@ async def status_pipeline(
             ) AS pending,
             (SELECT count(*) FROM {q("tickets")} WHERE is_spam) AS spam,
             (SELECT count(*) FROM {q("tickets")} WHERE is_tech) AS tech,
-            (SELECT count(*) FROM {q("tickets")} WHERE is_duplicate) AS duplicates"""
+            (SELECT count(*) FROM {q("tickets")} WHERE is_duplicate) AS duplicates,
+            (SELECT count(*) FROM {q("kb_articles")}) AS kb_articles,
+            (SELECT count(*) FROM {q("kb_articles")} WHERE status='validated') AS kb_validated,
+            (SELECT count(*) FROM {q("kb_articles")} WHERE ai_coverage) AS kb_ai_coverage"""
     )[0]
     return {
         **counts,

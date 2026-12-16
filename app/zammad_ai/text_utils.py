@@ -184,6 +184,17 @@ def _parse_dt(value) -> datetime | None:
         return None
 
 
+def has_agent_reply(articles: list[dict]) -> bool:
+    """True, если оператор давал внешний ответ (не internal, не автоответ, не пустой)."""
+    for a in articles:
+        if a.get("internal") or a.get("sender") != "Agent":
+            continue
+        body = strip_external_warning(a.get("body_text") or "").strip()
+        if body and not is_auto_reply(body):
+            return True
+    return False
+
+
 def compute_lifecycle(
     articles: list[dict], has_clarifying_questions: bool | None = None
 ) -> dict:

@@ -143,8 +143,12 @@ def q(table: str) -> str:
 
 
 def init_schema() -> None:
+    from app.knowledge_base.db import KB_DDL
+
     repo = get_repository()
-    repo.execute(DDL.format(schema=settings.zammadai.schema_name))
+    schema = settings.zammadai.schema_name
+    repo.execute(DDL.format(schema=schema))
+    repo.execute(KB_DDL.format(schema=schema))
 
 
 def execute(sql: str, params: tuple | None = None) -> list[dict[str, Any]]:

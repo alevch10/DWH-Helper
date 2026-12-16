@@ -2,12 +2,13 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
+from typing import Any
 
 from psycopg2.extras import Json
 
 from app.config.settings import settings
 from app.config.logger import get_logger
-from app.zammad_ai.db import execute, get_meta, q, set_meta, taxonomy_version
+from app.zammad_ai.db import execute, get_meta, q, set_meta, taxonomy_version, bump_version
 from app.bitrix.client import send_notification
 from app.ollama.client import OllamaClient
 from app.zammad_ai.rules import (
@@ -20,6 +21,7 @@ from app.zammad_ai.rules import (
 from app.zammad_ai.text_utils import (
     build_conversation,
     compute_lifecycle,
+    has_agent_reply,
     html_to_text,
     is_auto_reply,
     parse_header,
@@ -82,6 +84,9 @@ NO_QUESTIONS_PREFIXES = (
     "оператор не задавал",
     "без уточняющих",
 )
+
+# Фолбэк, когда LLM не предложила тему: в авторасширение таксономии не попадает
+FALLBACK_PROPOSAL = "Прочее (требует разметки)"
 
 
 def _name(value):
@@ -291,7 +296,7 @@ def _save_classification(
     proposed = res.get("new_category") if cat_id is None else None
     if cat_id is None and not proposed:
         proposed = {
-            "name": "Прочее (требует разметки)",
+            "name": FALLBACK_PROPOSAL,
             "description": (res.get("issue_summary") or "")[:300],
         }
 
@@ -436,6 +441,369 @@ def _find_results_category_id() -> int | None:
             ORDER BY id LIMIT 1"""
     )
     return rows[0]["id"] if rows else None
+
+
+EXAM_SUBCATEGORY_NAME = "Запрос результатов на e-mail"
+
+
+def _find_exam_subcategory_id() -> int | None:
+    """Активная подкатегория для запросов отправки результатов на почту."""
+    rows = execute(
+        f"""SELECT sc.id FROM {q("categories")} sc
+            LEFT JOIN {q("categories")} p ON p.id = sc.parent_id
+            WHERE sc.parent_id IS NOT NULL AND sc.status = 'active'
+              AND (sc.name ILIKE '%e-mail%' OR sc.name ILIKE '%email%' OR sc.name ILIKE '%почт%')
+              AND (sc.name ILIKE '%результат%' OR p.name ILIKE '%результат%'
+                   OR p.name ILIKE '%обследовани%')
+            ORDER BY sc.id LIMIT 1"""
+    )
+    return rows[0]["id"] if rows else None
+
+
+def _ensure_exam_subcategory(parent_id: int | None) -> int | None:
+    """Находит подкатегорию запросов результатов; при отсутствии создаёт её."""
+    sub_id = _find_exam_subcategory_id()
+    if sub_id:
+        return sub_id
+    if parent_id is None:
+        return None
+    rows = execute(
+        f"""INSERT INTO {q("categories")} (name, description, parent_id, created_version)
+            VALUES (%s, %s, %s, %s) RETURNING id""",
+        (
+            EXAM_SUBCATEGORY_NAME,
+            "Клиент просит направить результаты обследования или анализа на электронную почту",
+            parent_id,
+            taxonomy_version(),
+        ),
+    )
+    logger.info("Создана подкатегория #%s «%s»", rows[0]["id"], EXAM_SUBCATEGORY_NAME)
+    return rows[0]["id"]
+
+
+def _resolve_exam_topic(valid_cats: set[int]) -> tuple[int | None, int | None]:
+    """(category_id, subcategory_id) для regex-разметки запросов результатов.
+
+    Подкатегория ищется по шаблону (e-mail/email/почта) и автосоздаётся под
+    категорией результатов; фолбэк без подкатегории — детерминированный
+    (минимальный id активной категории).
+    """
+    results_cat = _find_results_category_id()
+    sub_id = _ensure_exam_subcategory(results_cat)
+    if sub_id:
+        parent_rows = execute(
+            f"SELECT parent_id FROM {q('categories')} WHERE id = %s", (sub_id,)
+        )
+        sub_parent = parent_rows[0]["parent_id"] if parent_rows else None
+        return (sub_parent or results_cat), sub_id
+    return (results_cat or min(valid_cats)), None
+
+
+def backfill_exam_subcategory(
+    dry_run: bool = False, fix_resolved: bool = True, limit: int = 0
+) -> dict:
+    """Доводка regex-разметки «Запрос результатов»: подкатегория + resolved.
+
+    resolved=true, если в тикете был внешний ответ оператора (не internal,
+    не автоответ). Валидированные значения не понижает: пересчитывает только
+    строки с resolved IS NOT TRUE.
+    """
+    results_cat = _find_results_category_id()
+    sub_id = _ensure_exam_subcategory(results_cat)
+    if not sub_id:
+        return {
+            "updated": 0, "resolved_updated": 0, "subcategory_id": None,
+            "skipped": True, "dry_run": dry_run,
+        }
+    parent_rows = execute(
+        f"SELECT parent_id FROM {q('categories')} WHERE id = %s", (sub_id,)
+    )
+    parent_id = parent_rows[0]["parent_id"] if parent_rows else results_cat
+
+    conditions = "cl.subcategory_id IS NULL"
+    if fix_resolved:
+        conditions = f"({conditions} OR cl.resolved IS NOT TRUE)"
+    limit_clause = "LIMIT %s" if limit and limit > 0 else ""
+    params = (limit,) if limit and limit > 0 else ()
+    rows = execute(
+        f"""SELECT cl.ticket_id, cl.subcategory_id, cl.resolved
+            FROM {q("classifications")} cl
+            WHERE cl.handled_by = 'regex' AND cl.exam_name IS NOT NULL
+              AND {conditions}
+            ORDER BY cl.ticket_id {limit_clause}""",
+        params,
+    )
+
+    updated = resolved_updated = 0
+    for r in rows:
+        agent_replied = has_agent_reply(_get_articles(r["ticket_id"])) if fix_resolved else None
+        need_sub = r["subcategory_id"] is None
+        need_res = fix_resolved and r["resolved"] is not True and agent_replied
+        if not (need_sub or need_res):
+            continue
+        updated += 1
+        resolved_updated += int(need_res)
+        if dry_run:
+            continue
+        execute(
+            f"""UPDATE {q("classifications")} cl
+                SET category_id = %s, subcategory_id = %s, resolved = %s
+                WHERE cl.ticket_id = %s""",
+            (parent_id, r["subcategory_id"] or sub_id,
+             agent_replied if need_res else r["resolved"], r["ticket_id"]),
+        )
+    logger.info(
+        "Backfill: %d regex-классификаций обновлено (resolved: %d), подкатегория #%s",
+        updated, resolved_updated, sub_id,
+    )
+    return {
+        "updated": updated, "resolved_updated": resolved_updated,
+        "subcategory_id": sub_id, "skipped": False, "dry_run": dry_run,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Обзор предложений новых тем (review-proposals + авторасширение в /process)
+# ---------------------------------------------------------------------------
+
+PROPOSALS_PER_LLM_CALL = 15
+AUTO_REVIEW_LIMIT = 30  # тем за один прогон process — хвост добирается следующими прогонами
+
+PROPOSAL_REVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "decisions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "action": {"type": "string", "enum": ["create", "merge", "reject"]},
+                    "category_name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "parent": {"type": "string"},
+                    "target_name": {"type": "string"},
+                },
+                "required": ["name", "action"],
+            },
+        }
+    },
+    "required": ["decisions"],
+}
+
+
+def _aggregate_proposals(min_count: int, limit: int = 0) -> list[dict]:
+    """Группировка тикетов по предложенным LLM темам: 12k тикетов → десятки тем."""
+    limit_clause = "LIMIT %s" if limit and limit > 0 else ""
+    params: list[Any] = [FALLBACK_PROPOSAL, min_count]
+    if limit and limit > 0:
+        params.append(limit)
+    return execute(
+        f"""SELECT proposed_new->>'name' AS name,
+                   max(proposed_new->>'description') AS description,
+                   count(*)::int AS tickets,
+                   (array_agg(issue_summary ORDER BY processed_at DESC)
+                       FILTER (WHERE issue_summary IS NOT NULL))[1:3] AS samples
+            FROM {q("classifications")}
+            WHERE proposed_new IS NOT NULL
+              AND category_id IS NULL
+              AND proposed_new->>'name' <> %s
+            GROUP BY proposed_new->>'name'
+            HAVING count(*) >= %s
+            ORDER BY count(*) DESC {limit_clause}""",
+        tuple(params),
+    )
+
+
+def _pending_proposal_count(name: str) -> int:
+    rows = execute(
+        f"""SELECT count(*)::int AS c FROM {q("classifications")}
+            WHERE proposed_new IS NOT NULL AND category_id IS NULL
+              AND proposed_new->>'name' = %s""",
+        (name,),
+    )
+    return rows[0]["c"] if rows else 0
+
+
+def _find_category_by_name(name: str) -> dict | None:
+    rows = execute(
+        f"""SELECT id, name, parent_id FROM {q("categories")}
+            WHERE status = 'active' AND name ILIKE %s
+            ORDER BY id LIMIT 1""",
+        (name.strip(),),
+    )
+    return rows[0] if rows else None
+
+
+def _review_proposal_batch(
+    client: OllamaClient, tax_text: str, proposals: list[dict]
+) -> list[dict]:
+    lines = []
+    for i, p in enumerate(proposals, 1):
+        samples = "; ".join(s for s in (p.get("samples") or []) if s) or "—"
+        lines.append(
+            f"{i}. «{p['name']}» — {p.get('description') or 'без описания'} "
+            f"({p['tickets']} тикетов; примеры: {str(samples)[:200]})"
+        )
+    resp = client.chat(
+        system="Ты — аналитик поддержки медицинской клиники. По списку предложений "
+        "новых тем и текущей таксономии реши судьбу каждого предложения:\n"
+        "- create: создать категорию (category_name — итоговое название; parent — имя "
+        "существующей верхнеуровневой категории-родителя или null для верхнего уровня);\n"
+        "- merge: слить в существующую категорию таксономии (target_name — её название);\n"
+        "- reject: мусор, дубль или слишком узкая тема.\n"
+        "Названия — короткие, конкретные, на русском, не пересекающиеся с существующими. "
+        "Ответ — JSON.",
+        user=f"ТАКСОНОМИЯ:\n{tax_text}\n\nПРЕДЛОЖЕНИЯ:\n" + "\n".join(lines),
+        schema=PROPOSAL_REVIEW_SCHEMA,
+    )
+    return resp.get("decisions") or []
+
+
+def _resolve_decision_target(
+    decision: dict, created_lower: set[str], dry_run: bool
+) -> dict | None:
+    """-> {id, name, parent_id, created} или None (не применимо)."""
+    if decision["action"] == "merge":
+        node = _find_category_by_name(decision.get("target_name") or decision["name"])
+        return {**node, "created": False} if node else None
+    cat_name = (decision.get("category_name") or decision["name"]).strip()
+    existing = _find_category_by_name(cat_name)
+    if existing:
+        return {**existing, "created": False}
+    if cat_name.lower() in created_lower:
+        return None  # в этом прогоне уже создаём такую
+    if dry_run:
+        return {"id": None, "name": cat_name, "parent_id": None, "created": True}
+    parent_name = (decision.get("parent") or "").strip()
+    parent_id = None
+    if parent_name:
+        parent = _find_category_by_name(parent_name)
+        if parent and parent["parent_id"] is None:
+            parent_id = parent["id"]
+        else:
+            logger.warning(
+                "Родитель «%s» не найден — «%s» будет создана верхнеуровневой",
+                parent_name, cat_name,
+            )
+    row = execute(
+        f"""INSERT INTO {q("categories")} (name, description, parent_id, created_version)
+            VALUES (%s, %s, %s, %s) RETURNING id""",
+        (cat_name, decision.get("description") or None, parent_id, taxonomy_version()),
+    )
+    return {"id": row[0]["id"], "name": cat_name, "parent_id": parent_id, "created": True}
+
+
+def _repoint_proposal(name: str, target: dict) -> None:
+    cat_id = target["parent_id"] or target["id"]
+    sub_id = target["id"] if target["parent_id"] else None
+    execute(
+        f"""UPDATE {q("classifications")} SET
+            category_id = %s, subcategory_id = %s, proposed_new = NULL
+            WHERE proposed_new IS NOT NULL AND category_id IS NULL
+              AND proposed_new->>'name' = %s""",
+        (cat_id, sub_id, name),
+    )
+
+
+def _apply_proposal_decisions(decisions: list[dict], dry_run: bool) -> dict:
+    counters = {"created": 0, "merged": 0, "rejected": 0, "skipped": 0, "tickets_updated": 0}
+    created_lower: set[str] = set()
+    applied: list[dict] = []
+    for d in decisions:
+        name = (d.get("name") or "").strip()
+        action = d.get("action")
+        if not name or action not in ("create", "merge", "reject"):
+            continue
+        pending = _pending_proposal_count(name)
+        if not pending:
+            counters["skipped"] += 1
+            continue
+        if action == "reject":
+            counters["rejected"] += 1
+            if not dry_run:
+                execute(
+                    f"UPDATE {q('classifications')} SET proposed_new = NULL "
+                    "WHERE proposed_new IS NOT NULL AND category_id IS NULL "
+                    "AND proposed_new->>'name' = %s",
+                    (name,),
+                )
+            counters["tickets_updated"] += pending
+            applied.append({"name": name, "action": "reject", "tickets": pending})
+            continue
+        target = _resolve_decision_target(d, created_lower, dry_run)
+        if target is None:
+            counters["skipped"] += 1
+            continue
+        if target["created"]:
+            counters["created"] += 1
+            created_lower.add(target["name"].lower())
+        else:
+            counters["merged"] += 1
+        if not dry_run:
+            _repoint_proposal(name, target)
+        counters["tickets_updated"] += pending
+        applied.append({
+            "name": name, "action": action, "category": target["name"],
+            "category_id": target["id"], "tickets": pending,
+        })
+    return {"counters": counters, "applied": applied}
+
+
+def review_proposals(
+    min_count: int = 1,
+    dry_run: bool = False,
+    limit: int = 0,
+    llm_delay: float | None = None,
+    client: OllamaClient | None = None,
+    ocfg=None,
+) -> dict:
+    """Разбор накопленных предложений новых тем: create/merge/reject + переразметка тикетов."""
+    if ocfg is None:
+        ocfg = settings.ollama.model_copy()
+        if llm_delay is not None:
+            ocfg.delay = llm_delay
+
+    proposals = _aggregate_proposals(min_count, limit)
+    result = {
+        "reviewed": len(proposals), "created": 0, "merged": 0, "rejected": 0,
+        "skipped": 0, "tickets_updated": 0, "dry_run": dry_run, "changes": [],
+    }
+    if not proposals:
+        return result
+
+    tax_text, _, _ = _taxonomy_text()
+    if client is None:
+        client = OllamaClient(ocfg, rate_limit_table=q("meta"))
+    for i in range(0, len(proposals), PROPOSALS_PER_LLM_CALL):
+        batch = proposals[i : i + PROPOSALS_PER_LLM_CALL]
+        try:
+            decisions = _review_proposal_batch(client, tax_text, batch)
+        except Exception as e:
+            logger.error("Обзор предложений таксономии (батч %d): %s",
+                         i // PROPOSALS_PER_LLM_CALL, e)
+            continue
+        outcome = _apply_proposal_decisions(decisions, dry_run)
+        for k in ("created", "merged", "rejected", "skipped", "tickets_updated"):
+            result[k] += outcome["counters"][k]
+        result["changes"].extend(outcome["applied"])
+
+    if result["created"] and not dry_run:
+        version = bump_version()
+        execute(
+            f"INSERT INTO {q('taxonomy_log')} (version, action, details) VALUES (%s, %s, %s)",
+            (version, "proposals_applied", Json({
+                "created": result["created"], "merged": result["merged"],
+                "tickets_updated": result["tickets_updated"],
+            })),
+        )
+    result["changes"] = result["changes"][:50]
+    logger.info(
+        "Обзор предложений: %d тем, создано %d, слито %d, отклонено %d, тикетов обновлено %d",
+        result["reviewed"], result["created"], result["merged"],
+        result["rejected"], result["tickets_updated"],
+    )
+    return result
 
 
 def _check_exam_duplicate(
@@ -641,19 +1009,19 @@ def process_batch(
                         _mark_duplicate(tid, dup_of)
                         stats["duplicates"] += 1
                         continue
-                    cat_id = _find_results_category_id() or next(iter(valid_cats))
+                    cat_ref, sub_ref = _resolve_exam_topic(valid_cats)
                     _save_classification(
                         tid,
                         {
-                            "category_id": cat_id,
-                            "subcategory_id": None,
+                            "category_id": cat_ref,
+                            "subcategory_id": sub_ref,
                             "problem": f"Запрос результатов: {exam_req['exam']}",
                             "issue_summary": f"Клиент просит направить результаты обследования "
                             f"«{exam_req['exam']}» от {exam_req['exam_date']} на email",
                             "exam_name": exam_req["exam"],
                             "clarifying_questions": [],
                             "operator_answer_summary": "",
-                            "resolved": False,
+                            "resolved": has_agent_reply(articles),
                         },
                         valid_cats,
                         sub_to_parent,
@@ -739,6 +1107,25 @@ def process_batch(
             _drain_futures(futures, rows_by_id, valid_cats, sub_to_parent, version, stats, block=False)
     finally:
         pool.shutdown(wait=True)
+
+    # Авторасширение таксономии: разбираем накопленные предложения новых тем.
+    # Идёт в конце прогона, только если он не dry-run и не остановлен по /stop.
+    if not dry_run and not stats.get("stopped"):
+        try:
+            growth = review_proposals(
+                min_count=cfg.taxonomy_autogrow_min_count,
+                dry_run=False,
+                limit=AUTO_REVIEW_LIMIT,
+                client=client,
+                ocfg=ocfg,
+            )
+            stats["taxonomy_growth"] = {
+                k: growth[k]
+                for k in ("reviewed", "created", "merged", "rejected", "tickets_updated")
+            }
+        except Exception as e:
+            logger.error("Авторасширение таксономии по предложениям: %s", e)
+            stats["taxonomy_growth"] = {"error": str(e)[:300]}
 
     logger.info("Process завершён: LLM=%d, regex=%d, без LLM=%d, дублей=%d, ошибок=%d",
                 stats["by_llm"], stats["by_regex"], stats["by_similarity"], stats["duplicates"], stats["errors"])

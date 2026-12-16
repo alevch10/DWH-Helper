@@ -132,6 +132,15 @@ class ZammadAISettings(BaseModel):
     spam_subjects: str = ""
     review_every: int = 200
 
+    # --- База знаний (kb_articles) ---
+    kb_coverage_threshold: float = 0.8  # порог коэффициента стандартности для покрытия ИИ
+    kb_min_basis: int = 10  # мин. число обращений по теме для значимого коэффициента
+    kb_sample_tickets: int = 30  # сколько обращений скармливать LLM на синтез статьи
+    kb_update_limit: int = 5  # сколько новых/обновлённых статей за один прогон update-docs
+
+    # --- Авторасширение таксономии (этап в конце /process) ---
+    taxonomy_autogrow_min_count: int = 5  # мин. число тикетов с предложением темы для создания узла
+
     write_enabled: bool = False
     digital_products_tag: str = "Вопрос по цифровым продуктам"
     tech_messages_tag: str = "Технические сообщения"

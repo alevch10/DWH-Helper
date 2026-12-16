@@ -39,6 +39,7 @@ class ProcessResponse(BaseModel):
     errors: int
     dry_run: bool
     stopped: bool = False
+    taxonomy_growth: dict = Field(default_factory=dict)
 
 
 class SyncRequest(BaseModel):
@@ -76,6 +77,40 @@ class MonitorResponse(BaseModel):
     alerts: list[str]
 
 
+class BackfillRequest(BaseModel):
+    dry_run: bool = False
+    fix_resolved: bool = Field(
+        True, description="Пересчитать resolved=true, где оператор давал внешний ответ"
+    )
+    limit: int = Field(0, ge=0, description="0 = без лимита")
+
+
+class BackfillResponse(BaseModel):
+    updated: int
+    resolved_updated: int
+    subcategory_id: int | None
+    skipped: bool
+    dry_run: bool
+
+
+class ReviewProposalsRequest(BaseModel):
+    min_count: int = Field(1, ge=1, description="Мин. число тикетов с предложением темы")
+    dry_run: bool = False
+    limit: int = Field(0, ge=0, description="0 = без лимита")
+    llm_delay: float | None = Field(None, ge=0)
+
+
+class ReviewProposalsResponse(BaseModel):
+    reviewed: int
+    created: int
+    merged: int
+    rejected: int
+    skipped: int
+    tickets_updated: int
+    dry_run: bool
+    changes: list[dict]
+
+
 class StatusResponse(BaseModel):
     enabled: bool
     tickets_total: int
@@ -85,3 +120,6 @@ class StatusResponse(BaseModel):
     tech: int
     duplicates: int
     taxonomy_version: int
+    kb_articles: int = 0
+    kb_validated: int = 0
+    kb_ai_coverage: int = 0
