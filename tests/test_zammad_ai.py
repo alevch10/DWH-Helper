@@ -908,6 +908,8 @@ def test_lk_mask_precedes_similarity_and_llm(monkeypatch):
         {"id": 1, "title": "Заявка на подключение ЛК"},
         {"id": 2, "title": " ЗАЯВКА  на подключение ЛК "},
         {"id": 3, "title": "Подключение личного кабинета"},
+        {"id": 4, "title": "Заявка на подключение ЛК через ЕСИА"},
+        {"id": 5, "title": "  Заявка на подключение ЛК  через есиа "},
     ]
     calls, saved = [], []
 
@@ -937,12 +939,13 @@ def test_lk_mask_precedes_similarity_and_llm(monkeypatch):
     monkeypatch.setattr(service, "_save_classification", save)
     monkeypatch.setattr(service, "_check_duplicate", unexpected)
     monkeypatch.setattr(service, "_classify_with_llm", unexpected)
-    assert service.process_batch(dry_run=True)["by_regex"] == 3
+    assert service.process_batch(dry_run=True)["by_regex"] == len(rows)
     assert calls == saved == []
     stats = service.process_batch(dry_run=False)
-    assert stats["by_regex"] == 3 and stats["by_llm"] == stats["by_similarity"] == 0
+    assert stats["by_regex"] == len(rows) and stats["by_llm"] == stats["by_similarity"] == 0
     assert calls == [4]
-    assert saved == [(1, "regex"), (2, "regex"), (3, "regex")]
+    assert saved == [(row["id"], "regex") for row in rows]
+    assert not service.parse_lk_connect("Заявка на подключение ЛК через ЕСИА не работает")
     assert not service.parse_lk_connect("Ошибка при подключении ЛК")
 
 
@@ -1006,6 +1009,7 @@ def test_backfill_lk_preview_and_apply(monkeypatch):
     preview = service.backfill_lk(dry_run=True, limit=1)
     assert preview["lk_updated"] == 1 and preview["lk_subcategory_id"] is None
     assert all(call.args[0].strip().startswith("SELECT") for call in cur.execute.call_args_list)
+    assert "заявка на подключение лк через есиа" in cur.execute.call_args.args[1][0]
     assert cur.execute.call_args.args[1][-1] == 1
 
     cur.fetchall.side_effect = [[{"id": 70}], [{"id": 71}], [{"ticket_id": 8}]]

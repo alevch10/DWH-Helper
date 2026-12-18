@@ -36,15 +36,16 @@ DIGITAL_PRODUCTS_RE = re.compile(
 )
 
 
-LK_REQUEST_TITLE = "Заявка на подключение ЛК"
-LK_CONNECT_TITLE_RE = re.compile(
-    rf"{re.escape(LK_REQUEST_TITLE)}|Подключение личного кабинета", re.I
+LK_REQUEST_TITLES = (
+    "заявка на подключение лк",
+    "заявка на подключение лк через есиа",
 )
 
 
 def parse_lk_connect(title: str) -> bool:
     """Форма подключения ЛК определяется темой независимо от числа ответов."""
-    return bool(LK_CONNECT_TITLE_RE.fullmatch(" ".join(title.split())))
+    normalized = " ".join(title.split()).lower()
+    return normalized in LK_REQUEST_TITLES or normalized == "подключение личного кабинета"
 
 
 EXAM_REQUEST_TITLE_RE = re.compile(

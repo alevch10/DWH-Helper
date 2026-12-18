@@ -12,7 +12,7 @@ from app.zammad_ai.db import execute, get_meta, q, set_meta, taxonomy_version, b
 from app.bitrix.client import send_notification
 from app.ollama.client import OllamaClient
 from app.zammad_ai.rules import (
-    LK_REQUEST_TITLE,
+    LK_REQUEST_TITLES,
     parse_lk_connect,
     EXAM_REQUEST_TITLE_RE,
     TemplateMatcher,
@@ -507,14 +507,14 @@ def backfill_lk(dry_run: bool = True, limit: int = 0) -> dict:
             f"""SELECT cl.ticket_id
                 FROM {q("classifications")} cl
                 JOIN {q("tickets")} t ON t.id = cl.ticket_id
-                WHERE {_LK_TITLE_SQL} = lower(%s)
+                WHERE {_LK_TITLE_SQL} IN %s
                   AND cl.status = 'done' AND cl.category_source = 'ai'
                   AND cl.handled_by IN ('similarity', 'llm', 'regex', 'rule')
                   AND NOT (t.is_spam OR t.is_tech OR t.is_duplicate)
                   AND (%s::int IS NULL OR cl.category_id IS DISTINCT FROM %s
                        OR cl.subcategory_id IS DISTINCT FROM %s)
                 ORDER BY cl.ticket_id LIMIT %s {lock}""",
-            (LK_REQUEST_TITLE, child, parent, child, limit or None),
+            (LK_REQUEST_TITLES, child, parent, child, limit or None),
         )
         ids = [r["ticket_id"] for r in cur.fetchall()]
         if ids and not dry_run:
@@ -641,10 +641,10 @@ def backfill_exam_subcategory(
             FROM {q("classifications")} cl
             JOIN {q("tickets")} t ON t.id = cl.ticket_id
             WHERE cl.handled_by = 'regex' AND cl.exam_name IS NOT NULL
-              AND {_LK_TITLE_SQL} IS DISTINCT FROM lower(%s)
+              AND COALESCE({_LK_TITLE_SQL}, '') NOT IN %s
               AND {conditions}
             ORDER BY cl.ticket_id {limit_clause}""",
-        (LK_REQUEST_TITLE, *params),
+        (LK_REQUEST_TITLES, *params),
     )
 
     updated = resolved_updated = 0
