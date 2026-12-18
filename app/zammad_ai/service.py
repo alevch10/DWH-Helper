@@ -1,7 +1,8 @@
 """Оркестрация пайплайна AI-классификации обращений Zammad."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone
+from threading import Lock, Semaphore
 from typing import Any
 
 from psycopg2.extras import Json
@@ -15,6 +16,8 @@ from app.zammad_ai.lock import lock_key
 from app.zammad_ai.rules import (
     RETURNED_MAIL_TITLE,
     is_returned_mail,
+    matches_any,
+    _split_patterns,
     LK_REQUEST_TITLES,
     parse_lk_connect,
     EXAM_REQUEST_TITLE_RE,
@@ -304,7 +307,7 @@ def _save_classification(
     sub_to_parent: dict,
     version: int,
     handled_by: str,
-) -> None:
+) -> tuple[int | None, int | None]:
     cat_id = res.get("category_id")
     sub_id = res.get("subcategory_id")
     if cat_id in sub_to_parent:
@@ -385,6 +388,7 @@ def _save_classification(
             tid,
         ),
     )
+    return cat_id, sub_id
 
 
 def _check_duplicate(
@@ -407,6 +411,8 @@ def _check_duplicate(
     for cand in candidates:
         cand_arts = _get_articles(cand["id"])
         cand_conv = build_conversation(cand_arts, max_chars=2500)
+        logger.info("[DEDUP] #%s проверка LLM с тикетом id=%s",
+                    ticket.get("number") or ticket["id"], cand["id"])
         resp = client.chat(
             system="Ты — аналитик поддержки медицинской клиники. Сравни два обращения "
             "одного пациента (один ЭМК). Дубликат (is_same_request=true) — пациент "
@@ -1221,46 +1227,51 @@ def _mark_duplicate(tid: int, dup_of: int) -> None:
     )
 
 
-def _drain_futures(futures: dict, rows_by_id: dict, valid_cats: set,
-                   sub_to_parent: dict, version: int, stats: dict,
-                   block: bool = True) -> None:
-    from concurrent.futures import FIRST_COMPLETED, wait
-    if not futures:
-        return
-    if block and len(futures) < 20:
-        return
-    done, _ = wait(list(futures.keys()), return_when=FIRST_COMPLETED)
-    for fut in done:
-        tid = futures.pop(fut)
-        row = rows_by_id.get(tid, {})
-        tnum = row.get("number") or tid
-        tdate = str(row.get("created_at") or "")[:10]
-        try:
-            res = fut.result()
-            _save_classification(tid, res, valid_cats, sub_to_parent, version, "llm")
-            stats["by_llm"] += 1
-            cat_row = execute(
-                f"SELECT name FROM {q('categories')} WHERE id = %s", (res.get("category_id"),)
-            ) if res.get("category_id") else []
+class _BatchProgress:
+    """Один итог на каждый тикет. Потоки завершаются в произвольном порядке."""
+
+    def __init__(self, total: int, dry_run: bool):
+        self.lock = Lock()
+        self.stats = {
+            "total": total, "processed": 0, "by_llm": 0, "by_similarity": 0,
+            "by_regex": 0, "by_rule": 0, "duplicates": 0, "skipped": 0,
+            "errors": 0, "dry_run": dry_run, "stopped": False,
+        }
+
+    def finish(self, ticket: dict, counter: str, detail: str) -> None:
+        with self.lock:
+            stats = self.stats
+            stats[counter] += 1
+            stats["processed"] += 1
+            done, total = stats["processed"], stats["total"]
+            method = {"duplicates": "DUPLICATE", "errors": "ERROR", "skipped": "SKIP"}.get(
+                counter, counter.removeprefix("by_").upper()
+            )
+            log = logger.error if counter == "errors" else logger.info
+            log(
+                "%s[%s] #%s (id=%s) → %s",
+                "[DRY RUN] " if stats["dry_run"] else "", method,
+                ticket.get("number") or ticket["id"], ticket["id"], detail,
+            )
             logger.info(
-                "LLM #%s (%s): категория=%s | %s",
-                tnum, tdate,
-                cat_row[0]["name"] if cat_row else res.get("new_category"),
-                str(res.get("problem"))[:90],
+                "[PROGRESS] %d/%d (%.1f%%) | LLM=%d | regex=%d | similarity=%d | "
+                "rule=%d | дубли=%d | пропуски=%d | ошибки=%d",
+                done, total, 100 * done / total, stats["by_llm"], stats["by_regex"],
+                stats["by_similarity"], stats["by_rule"], stats["duplicates"],
+                stats["skipped"], stats["errors"],
             )
-        except Exception as e:
-            logger.error("Тикет #%s (%s): ошибка классификации LLM: %s", tnum, tid, e)
-            execute(
-                f"""INSERT INTO {q("classifications")} (ticket_id, status, error, attempts)
-                    VALUES (%s, 'error', %s, 1)
-                    ON CONFLICT (ticket_id) DO UPDATE SET
-                        status = 'error', error = EXCLUDED.error,
-                        attempts = {q("classifications")}.attempts + 1""",
-                (tid, str(e)[:500]),
-            )
-            stats["errors"] += 1
-            stats["last_error"] = str(e)[:300]
-        stats["processed"] += 1
+
+
+def _record_classification_error(tid: int, error: Exception) -> None:
+    execute(
+        f"""INSERT INTO {q("classifications")} (ticket_id, status, error, attempts)
+            VALUES (%s, 'error', %s, 1)
+            ON CONFLICT (ticket_id) DO UPDATE SET
+                status = 'error', error = EXCLUDED.error,
+                attempts = {q("classifications")}.attempts + 1""",
+        (tid, str(error)[:500]),
+    )
+
 
 def process_batch(
     limit: int = 50,
@@ -1310,215 +1321,247 @@ def process_batch(
     matcher = _build_matcher()
     lk_topic = None
     version = taxonomy_version()
-    stats = {
-        "processed": 0,
-        "by_llm": 0,
-        "by_similarity": 0,
-        "by_regex": 0,
-        "duplicates": 0,
-        "errors": 0,
-        "dry_run": dry_run,
-        "stopped": False,
+    progress = _BatchProgress(len(rows), dry_run)
+    stats = progress.stats
+    names = {
+        row["id"]: row["name"]
+        for row in execute(f"SELECT id, name FROM {q('categories')} WHERE status = 'active'")
     }
 
-    from app.zammad_ai.rules import matches_any, _split_patterns
+    ignored = _split_patterns(cfg.ignore_subjects)
 
     logger.info("Process: выбрано %d тикетов (since=%s, limit=%s, workers=%s, delay=%s)",
                 len(rows), effective_since, limit, ocfg.concurrency, ocfg.delay)
-    rows_by_id = {r['id']: r for r in rows}
-    futures: dict = {}
-    pool = ThreadPoolExecutor(max_workers=max(1, ocfg.concurrency))
-    try:
-        for t in rows:
-            if stats["processed"] % 5 == 0 and get_meta("stop_requested") == "1":
-                logger.warning("Process остановлен по запросу /stop после %d тикетов", stats["processed"])
+    workers = max(1, ocfg.concurrency)
+    # Оставляем соединения для pipeline_lock и основного цикла.
+    writers = Semaphore(max(1, settings.db.maxconn - 2))
+
+    def topic(pair: tuple | None) -> str:
+        if not pair or pair[0] is None:
+            return "без категории"
+        return " → ".join(names.get(i, f"id={i}") for i in pair if i is not None)
+
+    def classify_and_save(ticket: dict, conversation: str, cats: set, parents: dict) -> None:
+        tid = ticket["id"]
+        logger.info("[LLM] #%s (id=%s) начало классификации", ticket.get("number") or tid, tid)
+        try:
+            result = _classify_with_llm(client, tax_text, conversation)
+            with writers:
+                pair = _save_classification(tid, result, cats, parents, version, "llm")
+        except Exception as exc:
+            progress.finish(ticket, "errors", f"LLM / сохранение: {type(exc).__name__}")
+            with writers:
+                _record_classification_error(tid, exc)
+            return
+        progress.finish(ticket, "by_llm", topic(pair))
+
+    def prepare(t: dict) -> str | None:
+        """Обработать правила синхронно или вернуть переписку для LLM."""
+        nonlocal lk_topic
+        tid = t["id"]
+        articles = _get_articles(tid)
+        if parse_lk_connect(t["title"] or ""):
+            if not dry_run:
+                if lk_topic is None:
+                    lk_topic = _ensure_lk_topic(version)
+                    parent, child = lk_topic
+                    if parent is not None and child is not None:
+                        valid_cats.add(parent)
+                        sub_to_parent[child] = parent
+                        names.update({parent: LK_CATEGORY, child: LK_SUBCATEGORY})
+                cat_id, sub_id = lk_topic
+                pair = _save_classification(
+                    tid,
+                    {
+                        "category_id": cat_id,
+                        "subcategory_id": sub_id,
+                        "problem": "Заявка на подключение личного кабинета",
+                        "issue_summary": "Пациент просит подключить личный кабинет (регистрация аккаунта)",
+                        "exam_name": None,
+                        "clarifying_questions": [],
+                        "operator_answer_summary": "",
+                        "is_digital_product": True,
+                        "resolved": has_agent_reply(articles),
+                    },
+                    valid_cats,
+                    sub_to_parent,
+                    version,
+                    "regex",
+                )
+            progress.finish(t, "by_regex", f"{LK_CATEGORY} → {LK_SUBCATEGORY}" if dry_run else topic(pair))
+            return None
+
+        conv = build_conversation(articles, max_chars=ocfg.max_conv_chars)
+        if not conv:
+            progress.finish(t, "skipped", "пустая переписка")
+            return None
+
+        # Шаблон «Запрос отправки обследования по email» — полностью без LLM
+        cust_msgs = [
+            strip_external_warning(a["body_text"] or "").strip()
+            for a in articles
+            if a["sender"] == "Customer"
+            and not a.get("internal")
+            and not is_auto_reply(a.get("body_text") or "")
+        ]
+        exam_req = parse_exam_request(t["title"] or "", cust_msgs)
+        if exam_req:
+            if not dry_run:
+                dup_of = _check_exam_duplicate(
+                    exam_req["emk"], exam_req["exam"], tid, t["created_at"]
+                )
+                if dup_of:
+                    _mark_duplicate(tid, dup_of)
+                    progress.finish(t, "duplicates", f"дубликат id={dup_of}")
+                    return None
+                cat_ref, sub_ref = _resolve_exam_topic(valid_cats)
+                if sub_ref and cat_ref in valid_cats:
+                    sub_to_parent[sub_ref] = cat_ref
+                    names.setdefault(sub_ref, EXAM_SUBCATEGORY_NAME)
+                pair = _save_classification(
+                    tid,
+                    {
+                        "category_id": cat_ref,
+                        "subcategory_id": sub_ref,
+                        "problem": f"Запрос результатов: {exam_req['exam']}",
+                        "issue_summary": f"Клиент просит направить результаты обследования "
+                        f"«{exam_req['exam']}» от {exam_req['exam_date']} на email",
+                        "exam_name": exam_req["exam"],
+                        "clarifying_questions": [],
+                        "operator_answer_summary": "",
+                        "resolved": has_agent_reply(articles),
+                    },
+                    valid_cats,
+                    sub_to_parent,
+                    version,
+                    "regex",
+                )
+            progress.finish(t, "by_regex", EXAM_SUBCATEGORY_NAME if dry_run else topic(pair))
+            return None
+
+        # Форма «Запрос отправки … по email» по субъекту, но тело не по шаблону
+        # (старые версии формы, переписка) — тема однозначная, LLM не нужна
+        if EXAM_REQUEST_TITLE_RE.match((t["title"] or "").strip()):
+            if not dry_run:
+                cat_ref, sub_ref = _resolve_exam_topic(valid_cats)
+                if sub_ref and cat_ref in valid_cats:
+                    sub_to_parent[sub_ref] = cat_ref
+                    names.setdefault(sub_ref, EXAM_SUBCATEGORY_NAME)
+                pair = _save_classification(
+                    tid,
+                    {
+                        "category_id": cat_ref,
+                        "subcategory_id": sub_ref,
+                        "problem": "Запрос отправки результатов по email",
+                        "issue_summary": (t["title"] or "").strip()[:250],
+                        "exam_name": None,
+                        "clarifying_questions": [],
+                        "operator_answer_summary": "",
+                        "resolved": has_agent_reply(articles),
+                    },
+                    valid_cats,
+                    sub_to_parent,
+                    version,
+                    "regex",
+                )
+            progress.finish(t, "by_regex", EXAM_SUBCATEGORY_NAME if dry_run else topic(pair))
+            return None
+
+        if matches_any(t["title"] or "", ignored):
+            if not dry_run:
+                _save_classification(
+                    tid,
+                    {
+                        "category_id": None,
+                        "subcategory_id": None,
+                        "problem": "Игнорируемое техническое письмо",
+                        "issue_summary": "Письмо из списка игнорируемых",
+                        "exam_name": None,
+                        "clarifying_questions": [],
+                        "operator_answer_summary": "",
+                        "resolved": True,
+                    },
+                    valid_cats,
+                    sub_to_parent,
+                    version,
+                    "rule",
+                )
+            progress.finish(t, "by_rule", "совпадение с ignore_subjects")
+            return None
+
+        dup_of = None
+        if not dry_run:
+            try:
+                dup_of = _check_duplicate(client, t, articles)
+            except Exception as e:
+                logger.warning("[DEDUP] #%s (id=%s) ошибка проверки LLM: %s",
+                               t.get("number") or tid, tid, type(e).__name__)
+        if dup_of:
+            _mark_duplicate(tid, dup_of)
+            progress.finish(t, "duplicates", f"дубликат id={dup_of}")
+            return None
+
+        match = matcher.match(cust_msgs[0]) if cust_msgs else None
+        if match:
+            pair, _, score = match
+            cat_id, sub_id = pair
+            if not dry_run:
+                pair = _save_classification(
+                    tid,
+                    {
+                        "category_id": cat_id,
+                        "subcategory_id": sub_id,
+                        "problem": conv[:80],
+                        "issue_summary": conv[:250],
+                        "exam_name": None,
+                        "clarifying_questions": [],
+                        "operator_answer_summary": "",
+                        "resolved": True,
+                    },
+                    valid_cats,
+                    sub_to_parent,
+                    version,
+                    "similarity",
+                )
+            progress.finish(t, "by_similarity", f"{topic(pair)} ({score:.0%})")
+            return None
+
+        if dry_run:
+            progress.finish(t, "by_llm", "потребуется классификация")
+            return None
+
+        return conv
+
+    pending = set()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for index, t in enumerate(rows):
+            if len(pending) >= workers:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    future.result()
+            if get_meta("stop_requested") == "1":
+                logger.warning("Process остановлен по запросу /stop, отправлено %d тикетов", index)
                 stats["stopped"] = True
                 break
-            tid = t["id"]
-            articles = _get_articles(tid)
-            if parse_lk_connect(t["title"] or ""):
-                stats["by_regex"] += 1
+            try:
+                conv = prepare(t)
+            except Exception as exc:
+                progress.finish(t, "errors", f"подготовка / правила: {type(exc).__name__}")
                 if not dry_run:
-                    if lk_topic is None:
-                        lk_topic = _ensure_lk_topic(version)
-                        parent, child = lk_topic
-                        if parent is not None and child is not None:
-                            valid_cats.add(parent)
-                            sub_to_parent[child] = parent
-                    cat_id, sub_id = lk_topic
-                    _save_classification(
-                        tid,
-                        {
-                            "category_id": cat_id,
-                            "subcategory_id": sub_id,
-                            "problem": "Заявка на подключение личного кабинета",
-                            "issue_summary": "Пациент просит подключить личный кабинет (регистрация аккаунта)",
-                            "exam_name": None,
-                            "clarifying_questions": [],
-                            "operator_answer_summary": "",
-                            "is_digital_product": True,
-                            "resolved": has_agent_reply(articles),
-                        },
-                        valid_cats,
-                        sub_to_parent,
-                        version,
-                        "regex",
-                    )
+                    _record_classification_error(t["id"], exc)
                 continue
+            if conv is not None:
+                pending.add(pool.submit(
+                    classify_and_save, t, conv, valid_cats.copy(), sub_to_parent.copy()
+                ))
 
-            conv = build_conversation(articles, max_chars=ocfg.max_conv_chars)
-            if not conv:
-                continue
-
-            # Шаблон «Запрос отправки обследования по email» — полностью без LLM
-            cust_msgs = [
-                strip_external_warning(a["body_text"] or "").strip()
-                for a in articles
-                if a["sender"] == "Customer"
-                and not a.get("internal")
-                and not is_auto_reply(a.get("body_text") or "")
-            ]
-            exam_req = parse_exam_request(t["title"] or "", cust_msgs)
-            if exam_req:
-                stats["by_regex"] += 1
-                if not dry_run:
-                    dup_of = _check_exam_duplicate(
-                        exam_req["emk"], exam_req["exam"], tid, t["created_at"]
-                    )
-                    if dup_of:
-                        _mark_duplicate(tid, dup_of)
-                        stats["duplicates"] += 1
-                        continue
-                    cat_ref, sub_ref = _resolve_exam_topic(valid_cats)
-                    if sub_ref and cat_ref in valid_cats:
-                        sub_to_parent[sub_ref] = cat_ref
-                    _save_classification(
-                        tid,
-                        {
-                            "category_id": cat_ref,
-                            "subcategory_id": sub_ref,
-                            "problem": f"Запрос результатов: {exam_req['exam']}",
-                            "issue_summary": f"Клиент просит направить результаты обследования "
-                            f"«{exam_req['exam']}» от {exam_req['exam_date']} на email",
-                            "exam_name": exam_req["exam"],
-                            "clarifying_questions": [],
-                            "operator_answer_summary": "",
-                            "resolved": has_agent_reply(articles),
-                        },
-                        valid_cats,
-                        sub_to_parent,
-                        version,
-                        "regex",
-                    )
-                continue
-
-            # Форма «Запрос отправки … по email» по субъекту, но тело не по шаблону
-            # (старые версии формы, переписка) — тема однозначная, LLM не нужна
-            if EXAM_REQUEST_TITLE_RE.match((t["title"] or "").strip()):
-                stats["by_regex"] += 1
-                if not dry_run:
-                    cat_ref, sub_ref = _resolve_exam_topic(valid_cats)
-                    if sub_ref and cat_ref in valid_cats:
-                        sub_to_parent[sub_ref] = cat_ref
-                    _save_classification(
-                        tid,
-                        {
-                            "category_id": cat_ref,
-                            "subcategory_id": sub_ref,
-                            "problem": "Запрос отправки результатов по email",
-                            "issue_summary": (t["title"] or "").strip()[:250],
-                            "exam_name": None,
-                            "clarifying_questions": [],
-                            "operator_answer_summary": "",
-                            "resolved": has_agent_reply(articles),
-                        },
-                        valid_cats,
-                        sub_to_parent,
-                        version,
-                        "regex",
-                    )
-                continue
-
-            if matches_any(t["title"] or "", _split_patterns(cfg.ignore_subjects)):
-                stats["by_similarity"] += 1
-                if not dry_run:
-                    _save_classification(
-                        tid,
-                        {
-                            "category_id": None,
-                            "subcategory_id": None,
-                            "problem": "Игнорируемое техническое письмо",
-                            "issue_summary": "Письмо из списка игнорируемых",
-                            "exam_name": None,
-                            "clarifying_questions": [],
-                            "operator_answer_summary": "",
-                            "resolved": True,
-                        },
-                        valid_cats,
-                        sub_to_parent,
-                        version,
-                        "rule",
-                    )
-                continue
-
-            dup_of = None
-            if not dry_run:
-                try:
-                    dup_of = _check_duplicate(client, t, articles)
-                except Exception as e:
-                    logger.warning("Тикет %s (%s): ошибка проверки дубликата LLM: %s",
-                                   t.get("number"), t["id"], e)
-            if dup_of:
-                if not dry_run:
-                    _mark_duplicate(tid, dup_of)
-                stats["duplicates"] += 1
-                continue
-
-            match = matcher.match(cust_msgs[0]) if cust_msgs else None
-            if match:
-                stats["by_similarity"] += 1
-                (cat_id, sub_id), _, _ = match
-                if not dry_run:
-                    _save_classification(
-                        tid,
-                        {
-                            "category_id": cat_id,
-                            "subcategory_id": sub_id,
-                            "problem": conv[:80],
-                            "issue_summary": conv[:250],
-                            "exam_name": None,
-                            "clarifying_questions": [],
-                            "operator_answer_summary": "",
-                            "resolved": True,
-                        },
-                        valid_cats,
-                        sub_to_parent,
-                        version,
-                        "similarity",
-                    )
-                continue
-
-            if dry_run:
-                stats["by_llm"] += 1
-                continue
-
-            futures[pool.submit(_classify_with_llm, client, tax_text, conv)] = tid
-
-            _drain_futures(futures, rows_by_id, valid_cats, sub_to_parent, version, stats)
-            if stats["processed"] > 0 and stats["processed"] % 25 == 0:
-                logger.info(
-                    "Process прогресс: LLM=%d (regex=%d, без LLM=%d, дублей=%d, ошибок=%d)",
-                    stats["processed"], stats["by_regex"],
-                    stats["by_similarity"], stats["duplicates"], stats["errors"],
-                )
-        while futures:
-            _drain_futures(futures, rows_by_id, valid_cats, sub_to_parent, version, stats, block=False)
-    finally:
-        pool.shutdown(wait=True)
+        for future in pending:
+            future.result()
 
     # Авторасширение таксономии: разбираем накопленные предложения новых тем.
     # Идёт в конце прогона, только если он не dry-run и не остановлен по /stop.
     if not dry_run and not stats.get("stopped"):
+        logger.info("Process: классификация завершена, проверка предложений таксономии")
         try:
             growth = review_proposals(
                 min_count=cfg.taxonomy_autogrow_min_count,
@@ -1541,8 +1584,10 @@ def process_batch(
             logger.error("Авторасширение таксономии по предложениям: %s", e)
             stats["taxonomy_growth"] = {"error": str(e)[:300]}
 
-    logger.info("Process завершён: LLM=%d, regex=%d, без LLM=%d, дублей=%d, ошибок=%d",
-                stats["by_llm"], stats["by_regex"], stats["by_similarity"], stats["duplicates"], stats["errors"])
+    logger.info("Process завершён: %d/%d, LLM=%d, regex=%d, similarity=%d, rule=%d, "
+                "дублей=%d, пропусков=%d, ошибок=%d", stats["processed"], stats["total"],
+                stats["by_llm"], stats["by_regex"], stats["by_similarity"], stats["by_rule"],
+                stats["duplicates"], stats["skipped"], stats["errors"])
     return stats
 
 

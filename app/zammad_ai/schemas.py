@@ -32,7 +32,10 @@ class ProcessRequest(BaseModel):
 
 
 class ProcessResponse(BaseModel):
-    processed: int
+    total: int = Field(description="Число выбранных тикетов")
+    processed: int = Field(description="Завершено, включая пропуски и ошибки")
+    skipped: int = 0
+    by_rule: int = 0
     by_llm: int
     by_similarity: int
     by_regex: int = 0

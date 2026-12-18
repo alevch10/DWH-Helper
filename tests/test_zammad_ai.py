@@ -929,7 +929,7 @@ def test_lk_mask_precedes_similarity_and_llm(monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("Форма подключения ЛК должна обрабатываться только маской")
 
-    monkeypatch.setattr(service, "execute", lambda *args: rows)
+    monkeypatch.setattr(service, "execute", lambda sql, *args: rows if "SELECT t.*" in sql else [])
     monkeypatch.setattr(service, "_taxonomy_text", lambda: ("[1] Результаты", {1}, {}))
     monkeypatch.setattr(service, "_ensure_lk_topic", ensure)
     monkeypatch.setattr(service, "_build_matcher", lambda: None)
@@ -1120,3 +1120,106 @@ def test_undelivered_scope_preview_and_create(monkeypatch):
         (80, 81, 5, "Undelivered Mail Returned to Sender", [17]),
     ]
     assert result["undelivered_subcategory_id"] == 81
+
+
+def test_process_saves_while_main_loop_is_busy(monkeypatch, caplog):
+    from threading import Event
+    from app.zammad_ai import service
+
+    rows = [{"id": i, "number": f"T{i}", "title": "Обращение"} for i in range(1, 9)]
+    rows[2]["title"] = "Заявка на подключение ЛК"
+    rows[3]["title"] = "Игнорировать"
+    template = "Прошу перенести запись врача на следующую неделю"
+    matcher = TemplateMatcher()
+    matcher.add_template(template, (1, 2))
+    second_started, first_saved = Event(), Event()
+    saved, errors = [], []
+
+    def articles(tid):
+        if tid == 2:
+            second_started.set()
+            # Основной поток ещё не отправил вторую задачу в пул.
+            assert first_saved.wait(3)
+            return []
+        text = template if tid == 5 else f"Закрытый текст обращения {tid}"
+        return [{"sender": "Customer", "body_text": text}]
+
+    def classify(client, tax, conv):
+        if conv.endswith("1"):
+            assert second_started.wait(3)
+        if conv.endswith("7"):
+            raise RuntimeError("Не удалось классифицировать")
+        return {"category_id": 1, "subcategory_id": 2}
+
+    def execute(sql, params=None):
+        if "SELECT t.*" in sql:
+            return rows
+        if "SELECT id, name" in sql:
+            return [{"id": 1, "name": "Приём", "parent_id": None, "description": ""},
+                    {"id": 2, "name": "Перенос", "parent_id": 1, "description": ""}]
+        if "INSERT INTO" in sql and "'error'" in sql:
+            errors.append(params[0])
+        return []
+
+    def save(tid, result, *args):
+        saved.append(tid)
+        if tid == 1:
+            first_saved.set()
+        return result["category_id"], result["subcategory_id"]
+
+    monkeypatch.setattr(service, "execute", execute)
+    monkeypatch.setattr(service, "set_meta", lambda *args: None)
+    monkeypatch.setattr(service, "get_meta", lambda *args: "0")
+    monkeypatch.setattr(service, "taxonomy_version", lambda: 1)
+    monkeypatch.setattr(service, "_get_articles", articles)
+    monkeypatch.setattr(service, "_classify_with_llm", classify)
+    monkeypatch.setattr(service, "_save_classification", save)
+    monkeypatch.setattr(service, "_ensure_lk_topic", lambda version: (70, 71))
+    monkeypatch.setattr(service, "_check_duplicate", lambda c, t, a: 99 if t["id"] == 6 else None)
+    monkeypatch.setattr(service, "_mark_duplicate", lambda *a: None)
+    monkeypatch.setattr(service, "_build_matcher", lambda: matcher)
+    monkeypatch.setattr(service, "review_proposals", lambda **kwargs: {
+        "reviewed": 0, "created": 0, "merged": 0, "rejected": 0, "tickets_updated": 0,
+    })
+    monkeypatch.setattr(service, "OllamaClient", lambda *args, **kwargs: None)
+    caplog.set_level("INFO", logger=service.__name__)
+    stats = service.process_batch(concurrency=2, ignore_subjects="Игнорировать")
+    assert stats["total"] == stats["processed"] == 8
+    assert stats["by_llm"] == 2 and errors == [7]
+    assert sorted(saved) == [1, 3, 4, 5, 8]
+    for key in ("by_regex", "by_rule", "by_similarity", "skipped", "errors", "duplicates"):
+        assert stats[key] == 1
+    assert "Закрытый текст" not in caplog.text
+    assert "Приём → Перенос (100%)" in caplog.text
+    progress = [line for line in caplog.messages if line.startswith("[PROGRESS]")]
+    assert len(progress) == 8
+    for i, line in enumerate(progress, 1):
+        assert f"{i}/8 " in line
+        assert f"#T{i} (id={i}) → " in caplog.text
+
+
+def test_process_route_forwards_concurrency(monkeypatch):
+    from contextlib import nullcontext
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.zammad_ai import router, service
+
+    app = FastAPI()
+    app.include_router(router.router, prefix="/zammad-ai")
+    app.dependency_overrides[router.require_pipeline_access] = lambda: None
+    monkeypatch.setattr(router, "pipeline_lock", lambda name: nullcontext())
+    monkeypatch.setattr(router, "init_schema", lambda: None)
+    seen = []
+
+    def process(*args, concurrency=None):
+        seen.append(concurrency)
+        return service._BatchProgress(0, True).stats
+
+    monkeypatch.setattr(service, "process_batch", process)
+    with TestClient(app) as client:
+        for payload in ({"concurrency": 6}, {}):
+            response = client.post("/zammad-ai/process", json=payload)
+            assert response.status_code == 200
+            assert response.json()["total"] == 0
+        assert client.post("/zammad-ai/process", json={"concurrency": 17}).status_code == 422
+    assert seen == [6, None]

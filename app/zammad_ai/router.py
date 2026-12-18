@@ -73,6 +73,7 @@ async def process_pipeline(
             payload.llm_delay,
             payload.ignore_subjects,
             payload.since_date,
+            concurrency=payload.concurrency,
         )
 
 
