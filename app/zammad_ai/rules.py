@@ -36,6 +36,17 @@ DIGITAL_PRODUCTS_RE = re.compile(
 )
 
 
+LK_REQUEST_TITLE = "Заявка на подключение ЛК"
+LK_CONNECT_TITLE_RE = re.compile(
+    rf"{re.escape(LK_REQUEST_TITLE)}|Подключение личного кабинета", re.I
+)
+
+
+def parse_lk_connect(title: str) -> bool:
+    """Форма подключения ЛК определяется темой независимо от числа ответов."""
+    return bool(LK_CONNECT_TITLE_RE.fullmatch(" ".join(title.split())))
+
+
 EXAM_REQUEST_TITLE_RE = re.compile(
     r"^Запрос отправки (?:обследования|анализа|заключения врача) по email$", re.I
 )
@@ -133,19 +144,19 @@ def normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-class TemplateMatcher:
+class TemplateMatcher[T]:
     """Сравнение нормализованного текста с библиотекой шаблонов (порог 70%)."""
 
     def __init__(self, threshold: float = 0.70) -> None:
         self.threshold = threshold
-        self.templates: list[tuple[str, str, str]] = []  # (norm_text, category, tag)
+        self.templates: list[tuple[str, T, str]] = []  # (norm_text, category, tag)
 
-    def add_template(self, raw_text: str, category: str, tag: str = "") -> None:
+    def add_template(self, raw_text: str, category: T, tag: str = "") -> None:
         norm = normalize_text(raw_text)
         if len(norm.split()) >= 4:
             self.templates.append((norm, category, tag))
 
-    def match(self, text: str) -> tuple[str, str, float] | None:
+    def match(self, text: str) -> tuple[T, str, float] | None:
         """Быстрое сходство по множеству значимых слов (без SequenceMatcher)."""
         norm = normalize_text(text)
         words = norm.split()
@@ -154,7 +165,8 @@ class TemplateMatcher:
         tokens = {w for w in words if w not in _STOPWORDS and len(w) > 2}
         if len(tokens) < 3:
             tokens = set(words)
-        best: tuple[str, str, float] | None = None
+        best: tuple[T, str, float] | None = None
+        ambiguous = False
         for tpl_norm, category, tag in self.templates:
             tpl_tokens = {w for w in tpl_norm.split() if w not in _STOPWORDS and len(w) > 2}
             if not tpl_tokens:
@@ -164,4 +176,7 @@ class TemplateMatcher:
             ratio = len(tokens & tpl_tokens) / min(len(tokens), len(tpl_tokens))
             if ratio >= self.threshold and (best is None or ratio > best[2]):
                 best = (category, tag, ratio)
-        return best
+                ambiguous = False
+            elif best and ratio == best[2] and (category, tag) != best[:2]:
+                ambiguous = True
+        return None if ambiguous else best

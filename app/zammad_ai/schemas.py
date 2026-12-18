@@ -1,6 +1,7 @@
 """Pydantic-модели API модуля Zammad AI."""
 
 from datetime import date
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -78,14 +79,21 @@ class MonitorResponse(BaseModel):
 
 
 class BackfillRequest(BaseModel):
+    scope: Literal["all", "exam", "lk"] = Field(
+        "all", description="all — оба прохода, lk — только подключение ЛК, exam — только результаты"
+    )
     dry_run: bool = False
     fix_resolved: bool = Field(
         True, description="Пересчитать resolved=true, где оператор давал внешний ответ"
     )
-    limit: int = Field(0, ge=0, description="0 = без лимита")
+    limit: int = Field(0, ge=0, description="Лимит на каждый проход, 0 = без лимита")
 
 
 class BackfillResponse(BaseModel):
+    lk_updated: int = Field(0, description="Заявки ЛК к исправлению или уже исправленные этим запуском")
+    lk_category_id: int | None = None
+    lk_subcategory_id: int | None = None
+    exam_skipped: bool = False
     updated: int
     resolved_updated: int
     rule_updated: int = 0

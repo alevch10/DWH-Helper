@@ -12,6 +12,8 @@ from app.zammad_ai.db import execute, get_meta, q, set_meta, taxonomy_version, b
 from app.bitrix.client import send_notification
 from app.ollama.client import OllamaClient
 from app.zammad_ai.rules import (
+    LK_REQUEST_TITLE,
+    parse_lk_connect,
     EXAM_REQUEST_TITLE_RE,
     TemplateMatcher,
     is_digital_product,
@@ -29,7 +31,7 @@ from app.zammad_ai.text_utils import (
     strip_external_warning,
 )
 from app.zammad_ai.zammad import ZammadClient
-from app.zammad_ai.taxonomy import ISSUE_SCHEMA
+from app.zammad_ai.taxonomy import ISSUE_SCHEMA, get_conn_tx
 
 logger = get_logger(__name__)
 
@@ -270,14 +272,18 @@ def _taxonomy_text() -> tuple[str, set[int], dict[int, int]]:
         "WHERE status = 'active' ORDER BY parent_id NULLS FIRST, id"
     )
     lines, valid_cats, sub_to_parent = [], set(), {}
-    for c in cats:
-        if c["parent_id"] is None:
-            valid_cats.add(c["id"])
-            lines.append(f"[{c['id']}] {c['name']} — {c['description'] or ''}")
+    children = {}
     for c in cats:
         if c["parent_id"] is not None:
-            sub_to_parent[c["id"]] = c["parent_id"]
-            lines.append(f"  [{c['id']}] {c['name']} — {c['description'] or ''}")
+            children.setdefault(c["parent_id"], []).append(c)
+    for c in cats:
+        if c["parent_id"] is not None:
+            continue
+        valid_cats.add(c["id"])
+        lines.append(f"[{c['id']}] {c['name']} — {c['description'] or ''}")
+        for sub in children.get(c["id"], []):
+            sub_to_parent[sub["id"]] = c["id"]
+            lines.append(f"  [{sub['id']}] {sub['name']} — {sub['description'] or ''}")
     return "\n".join(lines), valid_cats, sub_to_parent
 
 
@@ -295,6 +301,8 @@ def _save_classification(
         cat_id, sub_id = sub_to_parent[cat_id], cat_id
     if cat_id not in valid_cats:
         cat_id = None
+    if cat_id is None or sub_to_parent.get(sub_id) != cat_id:
+        sub_id = None
     proposed = res.get("new_category") if cat_id is None else None
     if cat_id is None and not proposed:
         proposed = {
@@ -414,25 +422,130 @@ def _check_duplicate(
     return None
 
 
-def _build_matcher() -> TemplateMatcher:
+def _build_matcher() -> TemplateMatcher[tuple[int, int | None]]:
     matcher = TemplateMatcher(threshold=0.70)
     # Сравниваем переписки с переписками (первое сообщение клиента),
     # а не с короткими issue_summary
     rows = execute(
-        f"""SELECT a.body_text, c.name
+        f"""SELECT a.body_text, cl.category_id, cl.subcategory_id
             FROM {q("classifications")} cl
             JOIN {q("categories")} c ON c.id = cl.category_id
+            LEFT JOIN {q("categories")} sc ON sc.id = cl.subcategory_id
             JOIN LATERAL (
                 SELECT body_text FROM {q("ticket_articles")} a
-                WHERE a.ticket_id = cl.ticket_id AND a.sender = 'Customer'
+                WHERE a.ticket_id = cl.ticket_id AND a.sender = 'Customer' AND NOT a.internal
                 ORDER BY a.created_at LIMIT 1
             ) a ON TRUE
-            WHERE cl.handled_by = 'llm'
+            WHERE cl.handled_by = 'llm' AND cl.status = 'done'
+              AND c.status = 'active' AND c.parent_id IS NULL
+              AND (cl.subcategory_id IS NULL OR (sc.status = 'active' AND sc.parent_id = c.id))
             ORDER BY cl.processed_at DESC LIMIT 150"""
     )
     for r in rows:
-        matcher.add_template(r["body_text"], r["name"])
+        matcher.add_template(r["body_text"] or "", (r["category_id"], r["subcategory_id"]))
     return matcher
+
+
+LK_CATEGORY = "Приложение и личный кабинет"
+LK_SUBCATEGORY = "Регистрация аккаунта"
+
+
+class AmbiguousLKTopic(ValueError):
+    """В активной таксономии несколько узлов с одним именем и родителем."""
+
+
+def _lk_topic(cur, version: int | None) -> tuple[int | None, int | None]:
+    """Без версии только ищем путь. Неоднозначность запрещает изменение."""
+    def ensure_node(name: str, parent_id: int | None) -> int | None:
+        cur.execute(
+            f"""SELECT id FROM {q("categories")}
+                WHERE status = 'active' AND parent_id IS NOT DISTINCT FROM %s
+                  AND lower(trim(name)) = lower(%s)""",
+            (parent_id, name),
+        )
+        rows = cur.fetchall()
+        if len(rows) > 1:
+            logger.warning("Неоднозначная тема ЛК «%s», требуется проверка", name)
+            raise AmbiguousLKTopic(f"Неоднозначная тема ЛК: {name}")
+        if not rows and version is None:
+            return None
+        if not rows:
+            cur.execute(
+                f"""INSERT INTO {q("categories")}
+                    (name, parent_id, is_digital_product, created_version)
+                    VALUES (%s, %s, TRUE, %s) RETURNING id""",
+                (name, parent_id, version),
+            )
+            rows = cur.fetchall()
+        return rows[0]["id"]
+
+    parent = ensure_node(LK_CATEGORY, None)
+    if parent is None:
+        return None, None
+    child = ensure_node(LK_SUBCATEGORY, parent)
+    return (parent, child) if child is not None else (None, None)
+
+
+def _ensure_lk_topic(version: int) -> tuple[int | None, int | None]:
+    with get_conn_tx() as cur:
+        try:
+            return _lk_topic(cur, version)
+        except AmbiguousLKTopic:
+            return None, None
+
+
+_LK_TITLE_SQL = "lower(trim(regexp_replace(t.title, '[[:space:]]+', ' ', 'g')))"
+
+
+def backfill_lk(dry_run: bool = True, limit: int = 0) -> dict:
+    """Исправляет только завершённую авторазметку формы подключения ЛК."""
+    version = None if dry_run else taxonomy_version()
+    with get_conn_tx() as cur:
+        parent, child = _lk_topic(cur, None)
+        lock = "" if dry_run else "FOR UPDATE OF cl, t"
+        cur.execute(
+            f"""SELECT cl.ticket_id
+                FROM {q("classifications")} cl
+                JOIN {q("tickets")} t ON t.id = cl.ticket_id
+                WHERE {_LK_TITLE_SQL} = lower(%s)
+                  AND cl.status = 'done' AND cl.category_source = 'ai'
+                  AND cl.handled_by IN ('similarity', 'llm', 'regex', 'rule')
+                  AND NOT (t.is_spam OR t.is_tech OR t.is_duplicate)
+                  AND (%s::int IS NULL OR cl.category_id IS DISTINCT FROM %s
+                       OR cl.subcategory_id IS DISTINCT FROM %s)
+                ORDER BY cl.ticket_id LIMIT %s {lock}""",
+            (LK_REQUEST_TITLE, child, parent, child, limit or None),
+        )
+        ids = [r["ticket_id"] for r in cur.fetchall()]
+        if ids and not dry_run:
+            if child is None:
+                parent, child = _lk_topic(cur, version)
+            cur.execute(
+                f"""UPDATE {q("classifications")}
+                    SET category_id = %s, subcategory_id = %s, handled_by = 'regex',
+                        proposed_new = NULL, exam_name = NULL, taxonomy_version = %s
+                    WHERE ticket_id = ANY(%s)""",
+                (parent, child, version, ids),
+            )
+            cur.execute(
+                f"""UPDATE {q("tickets")} SET is_digital_product = TRUE
+                    WHERE id = ANY(%s) AND NOT is_digital_product""",
+                (ids,),
+            )
+    return {"lk_updated": len(ids), "lk_category_id": parent, "lk_subcategory_id": child}
+
+
+def backfill_topics(dry_run: bool, fix_resolved: bool, limit: int, scope: str) -> dict:
+    result = {"updated": 0, "resolved_updated": 0, "subcategory_id": None,
+              "skipped": False, "dry_run": dry_run}
+    if scope in ("lk", "all"):
+        result.update(backfill_lk(dry_run, limit))
+    if scope in ("exam", "all"):
+        exam = backfill_exam_subcategory(dry_run, fix_resolved, limit)
+        result.update(exam)
+        result["exam_skipped"] = exam["skipped"]
+        result["skipped"] = exam["skipped"] and scope == "exam"
+    return result
 
 
 def _find_results_category_id() -> int | None:
@@ -484,12 +597,7 @@ def _ensure_exam_subcategory(parent_id: int | None) -> int | None:
 
 
 def _resolve_exam_topic(valid_cats: set[int]) -> tuple[int | None, int | None]:
-    """(category_id, subcategory_id) для regex-разметки запросов результатов.
-
-    Подкатегория ищется по шаблону (e-mail/email/почта) и автосоздаётся под
-    категорией результатов; фолбэк без подкатегории — детерминированный
-    (минимальный id активной категории).
-    """
+    """Запрос результатов без подходящей темы оставляем на проверку."""
     results_cat = _find_results_category_id()
     sub_id = _ensure_exam_subcategory(results_cat)
     if sub_id:
@@ -497,8 +605,9 @@ def _resolve_exam_topic(valid_cats: set[int]) -> tuple[int | None, int | None]:
             f"SELECT parent_id FROM {q('categories')} WHERE id = %s", (sub_id,)
         )
         sub_parent = parent_rows[0]["parent_id"] if parent_rows else None
-        return (sub_parent or results_cat), sub_id
-    return (results_cat or min(valid_cats)), None
+        if sub_parent in valid_cats:
+            return sub_parent, sub_id
+    return (results_cat if results_cat in valid_cats else None), None
 
 
 def backfill_exam_subcategory(
@@ -511,8 +620,8 @@ def backfill_exam_subcategory(
     строки с resolved IS NOT TRUE.
     """
     results_cat = _find_results_category_id()
-    sub_id = _ensure_exam_subcategory(results_cat)
-    if not sub_id:
+    sub_id = _find_exam_subcategory_id() if dry_run else _ensure_exam_subcategory(results_cat)
+    if not sub_id and not (dry_run and results_cat):
         return {
             "updated": 0, "resolved_updated": 0, "subcategory_id": None,
             "skipped": True, "dry_run": dry_run,
@@ -530,10 +639,12 @@ def backfill_exam_subcategory(
     rows = execute(
         f"""SELECT cl.ticket_id, cl.subcategory_id, cl.resolved
             FROM {q("classifications")} cl
+            JOIN {q("tickets")} t ON t.id = cl.ticket_id
             WHERE cl.handled_by = 'regex' AND cl.exam_name IS NOT NULL
+              AND {_LK_TITLE_SQL} IS DISTINCT FROM lower(%s)
               AND {conditions}
             ORDER BY cl.ticket_id {limit_clause}""",
-        params,
+        (LK_REQUEST_TITLE, *params),
     )
 
     updated = resolved_updated = 0
@@ -1028,10 +1139,11 @@ def _mark_duplicate(tid: int, dup_of: int) -> None:
     )
     execute(
         f"""INSERT INTO {q("classifications")}
-            (ticket_id, category_id, problem, issue_summary, status, handled_by)
-            SELECT %s, cl.category_id, 'Дубликат обращения', %s, 'done', 'duplicate'
+            (ticket_id, category_id, subcategory_id, problem, issue_summary, status, handled_by)
+            SELECT %s, cl.category_id, cl.subcategory_id, 'Дубликат обращения', %s, 'done', 'duplicate'
             FROM {q("classifications")} cl WHERE cl.ticket_id = %s
             ON CONFLICT (ticket_id) DO UPDATE SET
+                category_id = EXCLUDED.category_id, subcategory_id = EXCLUDED.subcategory_id,
                 status = 'done', handled_by = 'duplicate',
                 issue_summary = EXCLUDED.issue_summary, processed_at = now()""",
         (tid, f"Дубликат тикета {dup_of}", dup_of),
@@ -1125,6 +1237,7 @@ def process_batch(
 
     client = OllamaClient(ocfg, rate_limit_table=q("meta"))
     matcher = _build_matcher()
+    lk_topic = None
     version = taxonomy_version()
     stats = {
         "processed": 0,
@@ -1152,6 +1265,36 @@ def process_batch(
                 break
             tid = t["id"]
             articles = _get_articles(tid)
+            if parse_lk_connect(t["title"] or ""):
+                stats["by_regex"] += 1
+                if not dry_run:
+                    if lk_topic is None:
+                        lk_topic = _ensure_lk_topic(version)
+                        parent, child = lk_topic
+                        if parent is not None and child is not None:
+                            valid_cats.add(parent)
+                            sub_to_parent[child] = parent
+                    cat_id, sub_id = lk_topic
+                    _save_classification(
+                        tid,
+                        {
+                            "category_id": cat_id,
+                            "subcategory_id": sub_id,
+                            "problem": "Заявка на подключение личного кабинета",
+                            "issue_summary": "Пациент просит подключить личный кабинет (регистрация аккаунта)",
+                            "exam_name": None,
+                            "clarifying_questions": [],
+                            "operator_answer_summary": "",
+                            "is_digital_product": True,
+                            "resolved": has_agent_reply(articles),
+                        },
+                        valid_cats,
+                        sub_to_parent,
+                        version,
+                        "regex",
+                    )
+                continue
+
             conv = build_conversation(articles, max_chars=ocfg.max_conv_chars)
             if not conv:
                 continue
@@ -1176,6 +1319,8 @@ def process_batch(
                         stats["duplicates"] += 1
                         continue
                     cat_ref, sub_ref = _resolve_exam_topic(valid_cats)
+                    if sub_ref and cat_ref in valid_cats:
+                        sub_to_parent[sub_ref] = cat_ref
                     _save_classification(
                         tid,
                         {
@@ -1202,6 +1347,8 @@ def process_batch(
                 stats["by_regex"] += 1
                 if not dry_run:
                     cat_ref, sub_ref = _resolve_exam_topic(valid_cats)
+                    if sub_ref and cat_ref in valid_cats:
+                        sub_to_parent[sub_ref] = cat_ref
                     _save_classification(
                         tid,
                         {
@@ -1256,17 +1403,16 @@ def process_batch(
                 stats["duplicates"] += 1
                 continue
 
-            match = matcher.match(conv)
+            match = matcher.match(cust_msgs[0]) if cust_msgs else None
             if match:
                 stats["by_similarity"] += 1
-                cat_name, _, _ = match
+                (cat_id, sub_id), _, _ = match
                 if not dry_run:
-                    cat_id = next((cid for cid in valid_cats), None)
                     _save_classification(
                         tid,
                         {
                             "category_id": cat_id,
-                            "subcategory_id": None,
+                            "subcategory_id": sub_id,
                             "problem": conv[:80],
                             "issue_summary": conv[:250],
                             "exam_name": None,

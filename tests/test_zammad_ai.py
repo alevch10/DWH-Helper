@@ -582,10 +582,10 @@ def test_resolve_exam_topic_creates_then_finds(monkeypatch):
     )
     assert service._resolve_exam_topic({1}) == (1, 7)  # нашли существующую
 
-    # Фолбэк без категории результатов: детерминированный минимальный id, без подкатегории
+    # Без категории результатов нельзя подставлять произвольную тему
     monkeypatch.setattr(service, "_find_results_category_id", lambda: None)
     monkeypatch.setattr(service, "_find_exam_subcategory_id", lambda: None)
-    assert service._resolve_exam_topic({1, 5}) == (1, None)
+    assert service._resolve_exam_topic({1, 5}) == (None, None)
     assert service._ensure_exam_subcategory(None) is None  # без родителя не создаём
 
 
@@ -899,3 +899,154 @@ def test_backfill_repoints_rule_exam_subjects(monkeypatch):
     # FAQ не тронули — только субъекты «Запрос отправки … по email»
     assert res["rule_updated"] == 2
     assert updates and updates[-1] == (1, 7, [11, 12])
+
+
+def test_lk_mask_precedes_similarity_and_llm(monkeypatch):
+    from app.zammad_ai import service
+
+    rows = [
+        {"id": 1, "title": "Заявка на подключение ЛК"},
+        {"id": 2, "title": " ЗАЯВКА  на подключение ЛК "},
+        {"id": 3, "title": "Подключение личного кабинета"},
+    ]
+    calls, saved = [], []
+
+    def ensure(version):
+        calls.append(version)
+        return 70, 71
+
+    def save(tid, result, cats, parents, version, source):
+        assert result["category_id"] == 70 and 70 in cats
+        assert result["subcategory_id"] == 71 and parents[71] == 70
+        assert result["is_digital_product"]
+        saved.append((tid, source))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Форма подключения ЛК должна обрабатываться только маской")
+
+    monkeypatch.setattr(service, "execute", lambda *args: rows)
+    monkeypatch.setattr(service, "_taxonomy_text", lambda: ("[1] Результаты", {1}, {}))
+    monkeypatch.setattr(service, "_ensure_lk_topic", ensure)
+    monkeypatch.setattr(service, "_build_matcher", lambda: None)
+    monkeypatch.setattr(service, "taxonomy_version", lambda: 4)
+    monkeypatch.setattr(service, "get_meta", lambda *args: "0")
+    monkeypatch.setattr(service, "set_meta", lambda *args: None)
+    monkeypatch.setattr(service, "_get_articles", lambda tid: [
+        {"sender": "Customer", "body_text": "Прошу прислать результаты анализа на почту"}
+    ] * (tid - 1))
+    monkeypatch.setattr(service, "_save_classification", save)
+    monkeypatch.setattr(service, "_check_duplicate", unexpected)
+    monkeypatch.setattr(service, "_classify_with_llm", unexpected)
+    assert service.process_batch(dry_run=True)["by_regex"] == 3
+    assert calls == saved == []
+    stats = service.process_batch(dry_run=False)
+    assert stats["by_regex"] == 3 and stats["by_llm"] == stats["by_similarity"] == 0
+    assert calls == [4]
+    assert saved == [(1, "regex"), (2, "regex"), (3, "regex")]
+    assert not service.parse_lk_connect("Ошибка при подключении ЛК")
+
+
+def test_lk_topic_uses_exact_parent(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+    from app.zammad_ai import service
+
+    cur = MagicMock()
+    monkeypatch.setattr(service, "get_conn_tx", lambda: nullcontext(cur))
+    cur.fetchall.side_effect = [[], [{"id": 70}], [], [{"id": 71}]]
+    assert service._ensure_lk_topic(4) == (70, 71)
+    assert cur.execute.call_args_list[1].args[1] == ("Приложение и личный кабинет", None, 4)
+    assert cur.execute.call_args_list[3].args[1] == ("Регистрация аккаунта", 70, 4)
+    cur.fetchall.side_effect = [[{"id": 70}], [{"id": 71}]]
+    assert service._ensure_lk_topic(4) == (70, 71)
+    assert cur.execute.call_args.args[1] == (70, "Регистрация аккаунта")
+    cur.fetchall.side_effect = [[{"id": 70}, {"id": 72}]]
+    assert service._ensure_lk_topic(4) == (None, None)
+
+
+def test_similarity_preserves_pair_and_rejects_ties(monkeypatch):
+    from app.zammad_ai import service
+
+    text = "Прошу перенести запись врача на следующую неделю"
+    rows = [{"body_text": text, "category_id": 7, "subcategory_id": 9}]
+    monkeypatch.setattr(service, "execute", lambda sql: rows)
+    matcher = service._build_matcher()
+    assert matcher.match(text)[0] == (7, 9)
+    matcher.add_template(text, (7, 8))
+    assert matcher.match(text) is None
+
+
+def test_classification_rejects_foreign_subcategory(monkeypatch):
+    from app.zammad_ai import service
+
+    inserts = []
+
+    def execute(sql, params):
+        if "INSERT INTO" in sql:
+            inserts.append(params[:3])
+        return []
+
+    monkeypatch.setattr(service, "execute", execute)
+    monkeypatch.setattr(service, "_get_articles", lambda tid: [])
+    for category in (1, 7, 42):
+        result = {"category_id": category, "subcategory_id": 9}
+        service._save_classification(10, result, {1, 7}, {9: 7}, 1, "llm")
+    assert inserts == [(10, 1, None), (10, 7, 9), (10, None, None)]
+
+
+def test_backfill_lk_preview_and_apply(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+    from app.zammad_ai import service
+
+    cur = MagicMock()
+    monkeypatch.setattr(service, "get_conn_tx", lambda: nullcontext(cur))
+    monkeypatch.setattr(service, "taxonomy_version", lambda: 4)
+    cur.fetchall.side_effect = [[], [{"ticket_id": 8}]]
+    preview = service.backfill_lk(dry_run=True, limit=1)
+    assert preview["lk_updated"] == 1 and preview["lk_subcategory_id"] is None
+    assert all(call.args[0].strip().startswith("SELECT") for call in cur.execute.call_args_list)
+    assert cur.execute.call_args.args[1][-1] == 1
+
+    cur.fetchall.side_effect = [[{"id": 70}], [{"id": 71}], [{"ticket_id": 8}]]
+    result = service.backfill_lk(dry_run=False)
+    assert result == {"lk_updated": 1, "lk_category_id": 70, "lk_subcategory_id": 71}
+    assert cur.execute.call_args_list[-2].args[1] == (70, 71, 4, [8])
+    assert cur.execute.call_args.args[1] == ([8],)
+
+
+def test_backfill_endpoint_lk_only(monkeypatch):
+    from contextlib import nullcontext
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.zammad_ai import router, service
+
+    app = FastAPI()
+    app.include_router(router.router, prefix="/zammad-ai")
+    app.dependency_overrides[router.require_pipeline_access] = lambda: None
+    monkeypatch.setattr(router, "pipeline_lock", lambda name: nullcontext())
+    monkeypatch.setattr(router, "init_schema", lambda: pytest.fail("DDL в режиме просмотра"))
+    monkeypatch.setattr(service, "backfill_exam_subcategory", lambda *a: pytest.fail("Отдельный проход"))
+    calls = []
+
+    def backfill(dry_run, limit):
+        calls.append((dry_run, limit))
+        return {"lk_updated": 3}
+
+    monkeypatch.setattr(service, "backfill_lk", backfill)
+    with TestClient(app) as client:
+        response = client.post("/zammad-ai/backfill-exam-subcategory",
+                               json={"scope": "lk", "dry_run": True, "limit": 3})
+    assert response.status_code == 200
+    assert response.json()["lk_updated"] == 3
+    assert calls == [(True, 3)]
+
+
+def test_backfill_all_without_exam_category(monkeypatch):
+    from app.zammad_ai import service
+
+    monkeypatch.setattr(service, "backfill_lk", lambda *a: {"lk_updated": 2})
+    monkeypatch.setattr(service, "execute", lambda sql, params=None: [])
+    monkeypatch.setattr(service, "_ensure_exam_subcategory", lambda *a: pytest.fail("dry_run"))
+    result = service.backfill_topics(True, True, 0, "all")
+    assert result["lk_updated"] == 2 and result["exam_skipped"] and not result["skipped"]

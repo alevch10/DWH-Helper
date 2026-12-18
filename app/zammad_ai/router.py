@@ -150,20 +150,27 @@ async def review_proposals(
 @router.post(
     "/backfill-exam-subcategory",
     response_model=BackfillResponse,
-    deprecated=True,
-    summary="[deprecated] Разовая доводка regex-разметки запросов результатов",
+    summary="Исправить разметку заявок ЛК и запросов результатов без LLM",
 )
 async def backfill_exam_subcategory(
     payload: BackfillRequest | None = None,
     _: User | None = Depends(require_pipeline_access),
 ) -> dict:
-    """Проставляет подкатегорию «Запрос результатов на e-mail» regex-разметке без неё."""
+    """Для заявок «Заявка на подключение ЛК» задаёт «Приложение и личный кабинет»
+    → «Регистрация аккаунта». Только завершённая авторазметка, без дубликатов.
+    Перед записью проверьте количество через {"scope": "lk", "dry_run": true}.
+    Без scope выполняются оба прохода. fix_resolved относится только к результатам.
+    """
     p = payload or BackfillRequest()
-    with pipeline_lock("backfill_exam"):
-        await run_in_threadpool(init_schema)
-        return await run_in_threadpool(
-            service.backfill_exam_subcategory, p.dry_run, p.fix_resolved, p.limit
-        )
+    with pipeline_lock("process"):
+        if not p.dry_run and p.scope != "lk":
+            await run_in_threadpool(init_schema)
+        try:
+            return await run_in_threadpool(
+                service.backfill_topics, p.dry_run, p.fix_resolved, p.limit, p.scope
+            )
+        except service.AmbiguousLKTopic as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get("/status", response_model=StatusResponse)
