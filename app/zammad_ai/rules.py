@@ -6,6 +6,13 @@ from typing import Iterable
 
 from app.config.settings import settings
 
+RETURNED_MAIL_TITLE = "Undelivered Mail Returned to Sender"
+
+
+def is_returned_mail(title: str) -> bool:
+    return " ".join((title or "").split()).lower() == RETURNED_MAIL_TITLE.lower()
+
+
 TECH_SUBJECT_RE = re.compile(
     r"undelivered mail|недоставленное сообщение|недоставлено|undeliverable|"
     r"delivery status notification|mailer[\s._-]?daemon|returned to sender|"
@@ -98,6 +105,8 @@ def is_ignored_subject(title: str) -> bool:
 
 
 def is_tech_message(title: str, body: str = "") -> bool:
+    if is_returned_mail(title):
+        return False
     if TECH_SUBJECT_RE.search(title or ""):
         return True
     sample = (body or "")[:600]
@@ -109,6 +118,8 @@ def is_tech_message(title: str, body: str = "") -> bool:
 
 
 def is_spam_message(title: str, body: str = "") -> bool:
+    if is_returned_mail(title):
+        return True
     if matches_any(title, _split_patterns(settings.zammadai.spam_subjects)):
         return True
     # Не считаем спамом вопросы пациентов об акциях клиники

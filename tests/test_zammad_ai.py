@@ -124,7 +124,10 @@ def test_lifecycle_rhetorical_question_ignored():
 
 
 def test_rules_tech_spam_digital_products():
-    assert is_tech_message("Undelivered Mail Returned to Sender")
+    assert not is_tech_message("Undelivered Mail Returned to Sender")
+    assert is_spam_message("  UNDELIVERED Mail  Returned to Sender ")
+    assert is_tech_message("Undelivered Mail Returned to Sender: another message")
+    assert is_tech_message("Delivery Status Notification")
     assert is_tech_message("Недоставленное сообщение")
     assert is_spam_message(
         "Коммерческое предложение", "Предлагаем сотрудничество по SEO-продвижению"
@@ -958,8 +961,8 @@ def test_lk_topic_uses_exact_parent(monkeypatch):
     monkeypatch.setattr(service, "get_conn_tx", lambda: nullcontext(cur))
     cur.fetchall.side_effect = [[], [{"id": 70}], [], [{"id": 71}]]
     assert service._ensure_lk_topic(4) == (70, 71)
-    assert cur.execute.call_args_list[1].args[1] == ("Приложение и личный кабинет", None, 4)
-    assert cur.execute.call_args_list[3].args[1] == ("Регистрация аккаунта", 70, 4)
+    assert cur.execute.call_args_list[1].args[1] == ("Приложение и личный кабинет", None, True, 4)
+    assert cur.execute.call_args_list[3].args[1] == ("Регистрация аккаунта", 70, True, 4)
     cur.fetchall.side_effect = [[{"id": 70}], [{"id": 71}]]
     assert service._ensure_lk_topic(4) == (70, 71)
     assert cur.execute.call_args.args[1] == (70, "Регистрация аккаунта")
@@ -1049,8 +1052,71 @@ def test_backfill_endpoint_lk_only(monkeypatch):
 def test_backfill_all_without_exam_category(monkeypatch):
     from app.zammad_ai import service
 
+    from app.zammad_ai.schemas import BackfillRequest
+
+    monkeypatch.setattr(service, "backfill_undelivered", lambda *a: {"undelivered_updated": 3})
     monkeypatch.setattr(service, "backfill_lk", lambda *a: {"lk_updated": 2})
     monkeypatch.setattr(service, "execute", lambda sql, params=None: [])
     monkeypatch.setattr(service, "_ensure_exam_subcategory", lambda *a: pytest.fail("dry_run"))
-    result = service.backfill_topics(True, True, 0, "all")
+    request = BackfillRequest(dry_run=True)
+    assert request.scope == "all"
+    result = service.backfill_topics(**request.model_dump())
+    assert result["undelivered_updated"] == 3
     assert result["lk_updated"] == 2 and result["exam_skipped"] and not result["skipped"]
+
+
+def test_extract_marks_only_exact_returned_mail(monkeypatch):
+    from unittest.mock import Mock
+    from app.zammad_ai import service
+
+    client = Mock()
+    client.search_tickets_range.return_value = [
+        {"id": 1, "title": " Undelivered Mail Returned  to Sender "},
+        {"id": 2, "title": "Undelivered Mail Returned to Sender: report"},
+        {"id": 3, "title": "Delivery Status Notification"},
+    ]
+    flags = {}
+
+    def execute(sql, params=None):
+        if "INSERT INTO" in sql:
+            flags[params[0]] = params[10:12]
+        return []
+
+    backfill = Mock()
+    monkeypatch.setattr(service, "ZammadClient", lambda: client)
+    monkeypatch.setattr(service, "get_meta", lambda *a: None)
+    monkeypatch.setattr(service, "set_meta", lambda *a: None)
+    monkeypatch.setattr(service, "execute", execute)
+    monkeypatch.setattr(service, "backfill_undelivered", backfill)
+    service.extract_incremental()
+    assert flags == {1: (True, False), 2: (False, True), 3: (False, True)}
+    backfill.assert_called_once_with(dry_run=False, ticket_ids=[1])
+
+
+def test_undelivered_scope_preview_and_create(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+    from app.zammad_ai import service
+    from app.zammad_ai.schemas import BackfillRequest, BackfillResponse
+
+    cur = MagicMock()
+    monkeypatch.setattr(service, "get_conn_tx", lambda: nullcontext(cur))
+    monkeypatch.setattr(service, "taxonomy_version", lambda: 5)
+    monkeypatch.setattr(service, "backfill_lk", lambda *a: pytest.fail("ЛК"))
+    monkeypatch.setattr(service, "backfill_exam_subcategory", lambda *a: pytest.fail("Результаты"))
+    request = BackfillRequest(scope="undelivered", dry_run=True, limit=1)
+    cur.fetchall.side_effect = [[], [{"id": 17}]]
+    result = BackfillResponse(**service.backfill_topics(**request.model_dump()))
+    assert result.undelivered_updated == 1
+    assert all(call.args[0].strip().startswith("SELECT") for call in cur.execute.call_args_list)
+    assert cur.execute.call_args.args[1][-1] == 1
+
+    cur.fetchall.side_effect = [[], [{"id": 17}], [], [{"id": 80}], [], [{"id": 81}]]
+    result = service.backfill_undelivered(dry_run=False)
+    inserts = [call.args[1] for call in cur.execute.call_args_list if "INSERT INTO" in call.args[0]]
+    assert inserts == [
+        ("Служебное и спам", None, False, 5),
+        ("Undelivered Mail Returned to Sender", 80, False, 5),
+        (80, 81, 5, "Undelivered Mail Returned to Sender", [17]),
+    ]
+    assert result["undelivered_subcategory_id"] == 81

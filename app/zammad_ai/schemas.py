@@ -79,8 +79,8 @@ class MonitorResponse(BaseModel):
 
 
 class BackfillRequest(BaseModel):
-    scope: Literal["all", "exam", "lk"] = Field(
-        "all", description="all — оба прохода, lk — только подключение ЛК, exam — только результаты"
+    scope: Literal["all", "exam", "lk", "undelivered"] = Field(
+        "all", description="all — ЛК, результаты и возвраты почты, lk — ЛК, exam — результаты, undelivered — только возвраты почты"
     )
     dry_run: bool = False
     fix_resolved: bool = Field(
@@ -90,6 +90,9 @@ class BackfillRequest(BaseModel):
 
 
 class BackfillResponse(BaseModel):
+    undelivered_updated: int = 0
+    undelivered_category_id: int | None = None
+    undelivered_subcategory_id: int | None = None
     lk_updated: int = Field(0, description="Заявки ЛК к исправлению или уже исправленные этим запуском")
     lk_category_id: int | None = None
     lk_subcategory_id: int | None = None

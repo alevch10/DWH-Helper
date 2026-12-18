@@ -11,7 +11,10 @@ from app.config.logger import get_logger
 from app.zammad_ai.db import execute, get_meta, q, set_meta, taxonomy_version, bump_version
 from app.bitrix.client import send_notification
 from app.ollama.client import OllamaClient
+from app.zammad_ai.lock import lock_key
 from app.zammad_ai.rules import (
+    RETURNED_MAIL_TITLE,
+    is_returned_mail,
     LK_REQUEST_TITLES,
     parse_lk_connect,
     EXAM_REQUEST_TITLE_RE,
@@ -133,8 +136,11 @@ def extract_incremental(
     fetched_articles = 0
     logger.info("Extract: найдено %d тикетов", len(tickets))
 
+    returned_ids = []
     for t in tickets:
         title = t.get("title") or ""
+        if is_returned_mail(title):
+            returned_ids.append(t["id"])
         is_tech = is_tech_message(title)
         is_spam = is_spam_message(title) and not is_tech
         existing = execute(f"SELECT id FROM {q('tickets')} WHERE id = %s", (t["id"],))
@@ -170,6 +176,7 @@ def extract_incremental(
                 title,
                 _parse_ts(t.get("created_at")),
                 _parse_ts(t.get("updated_at")),
+                _parse_ts(t.get("close_at")),
                 _name(t.get("state")),
                 _name(t.get("priority")),
                 _name(t.get("group")),
@@ -179,6 +186,9 @@ def extract_incremental(
                 Json(t),
             ),
         )
+
+    if returned_ids:
+        backfill_undelivered(dry_run=False, ticket_ids=returned_ids)
 
     last_saved = get_meta("last_extract_date")
     if not last_saved or end_date.isoformat() >= last_saved:
@@ -450,11 +460,13 @@ LK_CATEGORY = "Приложение и личный кабинет"
 LK_SUBCATEGORY = "Регистрация аккаунта"
 
 
-class AmbiguousLKTopic(ValueError):
+class AmbiguousTopic(ValueError):
     """В активной таксономии несколько узлов с одним именем и родителем."""
 
 
-def _lk_topic(cur, version: int | None) -> tuple[int | None, int | None]:
+def _topic_path(
+    cur, version: int | None, category: str, subcategory: str, *, digital: bool
+) -> tuple[int | None, int | None]:
     """Без версии только ищем путь. Неоднозначность запрещает изменение."""
     def ensure_node(name: str, parent_id: int | None) -> int | None:
         cur.execute(
@@ -465,36 +477,40 @@ def _lk_topic(cur, version: int | None) -> tuple[int | None, int | None]:
         )
         rows = cur.fetchall()
         if len(rows) > 1:
-            logger.warning("Неоднозначная тема ЛК «%s», требуется проверка", name)
-            raise AmbiguousLKTopic(f"Неоднозначная тема ЛК: {name}")
+            logger.warning("Неоднозначная тема «%s», требуется проверка", name)
+            raise AmbiguousTopic(f"Неоднозначная тема: {name}")
         if not rows and version is None:
             return None
         if not rows:
             cur.execute(
                 f"""INSERT INTO {q("categories")}
                     (name, parent_id, is_digital_product, created_version)
-                    VALUES (%s, %s, TRUE, %s) RETURNING id""",
-                (name, parent_id, version),
+                    VALUES (%s, %s, %s, %s) RETURNING id""",
+                (name, parent_id, digital, version),
             )
             rows = cur.fetchall()
         return rows[0]["id"]
 
-    parent = ensure_node(LK_CATEGORY, None)
+    parent = ensure_node(category, None)
     if parent is None:
         return None, None
-    child = ensure_node(LK_SUBCATEGORY, parent)
+    child = ensure_node(subcategory, parent)
     return (parent, child) if child is not None else (None, None)
+
+
+def _lk_topic(cur, version: int | None) -> tuple[int | None, int | None]:
+    return _topic_path(cur, version, LK_CATEGORY, LK_SUBCATEGORY, digital=True)
 
 
 def _ensure_lk_topic(version: int) -> tuple[int | None, int | None]:
     with get_conn_tx() as cur:
         try:
             return _lk_topic(cur, version)
-        except AmbiguousLKTopic:
+        except AmbiguousTopic:
             return None, None
 
 
-_LK_TITLE_SQL = "lower(trim(regexp_replace(t.title, '[[:space:]]+', ' ', 'g')))"
+_NORMALIZED_TITLE_SQL = "lower(trim(regexp_replace(t.title, '[[:space:]]+', ' ', 'g')))"
 
 
 def backfill_lk(dry_run: bool = True, limit: int = 0) -> dict:
@@ -507,7 +523,7 @@ def backfill_lk(dry_run: bool = True, limit: int = 0) -> dict:
             f"""SELECT cl.ticket_id
                 FROM {q("classifications")} cl
                 JOIN {q("tickets")} t ON t.id = cl.ticket_id
-                WHERE {_LK_TITLE_SQL} IN %s
+                WHERE {_NORMALIZED_TITLE_SQL} IN %s
                   AND cl.status = 'done' AND cl.category_source = 'ai'
                   AND cl.handled_by IN ('similarity', 'llm', 'regex', 'rule')
                   AND NOT (t.is_spam OR t.is_tech OR t.is_duplicate)
@@ -535,9 +551,64 @@ def backfill_lk(dry_run: bool = True, limit: int = 0) -> dict:
     return {"lk_updated": len(ids), "lk_category_id": parent, "lk_subcategory_id": child}
 
 
+SPAM_CATEGORY = "Служебное и спам"
+
+
+def backfill_undelivered(
+    dry_run: bool = True, limit: int = 0, ticket_ids: list[int] | None = None
+) -> dict:
+    """Общий проход для /extract и истории, включая письма без классификации."""
+    version = None if dry_run else taxonomy_version()
+    with get_conn_tx() as cur:
+        # /extract и ручной backfill используют разные блокировки пайплайна.
+        if not dry_run:
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key("undelivered"),))
+        parent, child = _topic_path(cur, None, SPAM_CATEGORY, RETURNED_MAIL_TITLE, digital=False)
+        lock = "" if dry_run else "FOR UPDATE OF t"
+        cur.execute(
+            f"""SELECT t.id FROM {q("tickets")} t
+                LEFT JOIN {q("classifications")} cl ON cl.ticket_id = t.id
+                WHERE {_NORMALIZED_TITLE_SQL} = lower(%s)
+                  AND (%s::bigint[] IS NULL OR t.id = ANY(%s))
+                  AND (cl.ticket_id IS NULL OR cl.category_source = 'ai')
+                  AND (NOT t.is_spam OR t.is_tech OR cl.ticket_id IS NULL
+                       OR %s::int IS NULL OR cl.category_id IS DISTINCT FROM %s
+                       OR cl.subcategory_id IS DISTINCT FROM %s OR cl.status <> 'done')
+                ORDER BY t.id LIMIT %s {lock}""",
+            (RETURNED_MAIL_TITLE, ticket_ids, ticket_ids, child, parent, child, limit or None),
+        )
+        ids = [row["id"] for row in cur.fetchall()]
+        if ids and not dry_run:
+            if child is None:
+                parent, child = _topic_path(
+                    cur, version, SPAM_CATEGORY, RETURNED_MAIL_TITLE, digital=False
+                )
+            cur.execute(
+                f"""UPDATE {q("tickets")} SET is_spam = TRUE, is_tech = FALSE
+                    WHERE id = ANY(%s)""",
+                (ids,),
+            )
+            cur.execute(
+                f"""INSERT INTO {q("classifications")} AS cl
+                    (ticket_id, category_id, subcategory_id, handled_by, taxonomy_version, problem)
+                    SELECT id, %s, %s, 'regex', %s, %s FROM unnest(%s::bigint[]) AS u(id)
+                    ON CONFLICT (ticket_id) DO UPDATE SET
+                        category_id = EXCLUDED.category_id, subcategory_id = EXCLUDED.subcategory_id,
+                        handled_by = 'regex', taxonomy_version = EXCLUDED.taxonomy_version,
+                        problem = EXCLUDED.problem, status = 'done', processed_at = now(),
+                        proposed_new = NULL, exam_name = NULL, error = NULL, attempts = 0
+                    WHERE cl.category_source = 'ai'""",
+                (parent, child, version, RETURNED_MAIL_TITLE, ids),
+            )
+    return {"undelivered_updated": len(ids), "undelivered_category_id": parent,
+            "undelivered_subcategory_id": child}
+
+
 def backfill_topics(dry_run: bool, fix_resolved: bool, limit: int, scope: str) -> dict:
     result = {"updated": 0, "resolved_updated": 0, "subcategory_id": None,
               "skipped": False, "dry_run": dry_run}
+    if scope in ("undelivered", "all"):
+        result.update(backfill_undelivered(dry_run, limit))
     if scope in ("lk", "all"):
         result.update(backfill_lk(dry_run, limit))
     if scope in ("exam", "all"):
@@ -641,7 +712,7 @@ def backfill_exam_subcategory(
             FROM {q("classifications")} cl
             JOIN {q("tickets")} t ON t.id = cl.ticket_id
             WHERE cl.handled_by = 'regex' AND cl.exam_name IS NOT NULL
-              AND COALESCE({_LK_TITLE_SQL}, '') NOT IN %s
+              AND COALESCE({_NORMALIZED_TITLE_SQL}, '') NOT IN %s
               AND {conditions}
             ORDER BY cl.ticket_id {limit_clause}""",
         (LK_REQUEST_TITLES, *params),

@@ -150,7 +150,7 @@ async def review_proposals(
 @router.post(
     "/backfill-exam-subcategory",
     response_model=BackfillResponse,
-    summary="Исправить разметку заявок ЛК и запросов результатов без LLM",
+    summary="Исправить разметку заявок ЛК, результатов или возвратов почты без LLM",
 )
 async def backfill_exam_subcategory(
     payload: BackfillRequest | None = None,
@@ -159,17 +159,19 @@ async def backfill_exam_subcategory(
     """Для заявок на подключение ЛК, в том числе через ЕСИА, задаёт «Приложение и личный кабинет»
     → «Регистрация аккаунта». Только завершённая авторазметка, без дубликатов.
     Перед записью проверьте количество через {"scope": "lk", "dry_run": true}.
-    Без scope выполняются оба прохода. fix_resolved относится только к результатам.
+    scope=undelivered отдельно помечает «Undelivered Mail Returned to Sender» как спам
+    и назначает одноимённую подтему в «Служебное и спам», включая письма без разметки.
+    При scope=all или без scope выполняются все три прохода. fix_resolved относится только к результатам.
     """
     p = payload or BackfillRequest()
     with pipeline_lock("process"):
-        if not p.dry_run and p.scope != "lk":
+        if not p.dry_run and p.scope in ("exam", "all"):
             await run_in_threadpool(init_schema)
         try:
             return await run_in_threadpool(
                 service.backfill_topics, p.dry_run, p.fix_resolved, p.limit, p.scope
             )
-        except service.AmbiguousLKTopic as exc:
+        except service.AmbiguousTopic as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
