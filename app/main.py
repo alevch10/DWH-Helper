@@ -19,6 +19,16 @@ logger = get_logger(__name__)
 
 app = FastAPI(
     title=settings.title,
+    openapi_tags=[{
+        "name": "Zammad AI",
+        "description": (
+            "Обработка обращений поддержки. В **Authorize** укажите сервисный токен или токен "
+            "Яндекс ID с правом записи. Введите сам токен без префикса Bearer. "
+            "Основной порядок работы — `/extract`, затем `/process` и при необходимости `/sync-zammad`. "
+            "Для пересмотра истории используйте `/taxonomy/refine`. Во всех примерах пути "
+            "указаны относительно `/zammad-ai`."
+        ),
+    }],
     description=(
         f"{settings.description}\n\n"
         f"[Получить API-токен](https://oauth.yandex.ru/authorize?response_type=token&client_id={settings.yandex.client_id})"

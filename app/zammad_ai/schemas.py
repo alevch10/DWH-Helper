@@ -7,9 +7,20 @@ from pydantic import BaseModel, Field
 
 
 class ExtractRequest(BaseModel):
-    start_date: date | None = None
-    end_date: date | None = None
-    articles_limit: int = Field(1000, ge=1, le=10000)
+    start_date: date | None = Field(
+        None,
+        description="Первый день поиска по дате обновления тикета, включительно (ГГГГ-ММ-ДД). По умолчанию берётся дата последней выгрузки, но не позднее дня перед end_date. При первом запуске берётся день перед end_date.",
+    )
+    end_date: date | None = Field(
+        None,
+        description="Последний день поиска включительно (ГГГГ-ММ-ДД). По умолчанию сегодня по UTC.",
+    )
+    articles_limit: int = Field(
+        1000,
+        ge=1,
+        le=10000,
+        description="Для скольких тикетов загрузить переписку за вызов (1–10 000, по умолчанию 1000). Сначала берутся новые по дате создания из всей очереди DWH. Число загружаемых карточек этим параметром не ограничивается.",
+    )
 
 
 class ExtractResponse(BaseModel):
@@ -21,13 +32,33 @@ class ExtractResponse(BaseModel):
 
 
 class ProcessRequest(BaseModel):
-    limit: int = Field(0, ge=0, description="0 = без лимита")
-    dry_run: bool = False
-    llm_delay: float | None = Field(None, ge=0)
-    ignore_subjects: str | None = None
-    concurrency: int | None = Field(None, ge=1, le=16, description="Параллельных воркеров LLM")
+    limit: int = Field(
+        0,
+        ge=0,
+        description="Максимум тикетов на запуск, начиная с самых новых. При 0 или пропуске берётся ZAMMADAI_BATCH_LIMIT. Если и он равен 0, ограничения нет.",
+    )
+    dry_run: bool = Field(
+        False,
+        description="При true оценивает распределение по правилам и потребность в LLM без вызовов модели и записи классификаций. Проверка дубликатов пропускается. По умолчанию false — сохранять результаты.",
+    )
+    llm_delay: float | None = Field(
+        None,
+        ge=0,
+        description="Минимальный интервал между началами запросов к Ollama в секундах. 0 отключает задержку для этого запуска. При пропуске используется OLLAMA_DELAY.",
+    )
+    ignore_subjects: str | None = Field(
+        None,
+        description="Список регулярных выражений через запятую для поиска в заголовке без учёта регистра. Совпадение после встроенных масок даёт разметку rule без темы и без LLM. Заменяет список сервера только на этот запуск. Пустая строка отключает список, null оставляет настройки сервера.",
+    )
+    concurrency: int | None = Field(
+        None,
+        ge=1,
+        le=16,
+        description="Число параллельных задач классификации LLM от 1 до 16. При пропуске берётся OLLAMA_CONCURRENCY. Интервал llm_delay продолжает действовать.",
+    )
     since_date: date | None = Field(
-        None, description="Обрабатывать тикеты не старше этой даты"
+        None,
+        description="Нижняя граница по дате создания тикета включительно (ГГГГ-ММ-ДД). При пропуске используется ZAMMADAI_CLASSIFY_SINCE_DATE. Если настройка пустая, фильтра по дате нет.",
     )
 
 
@@ -47,12 +78,24 @@ class ProcessResponse(BaseModel):
 
 
 class SyncRequest(BaseModel):
-    limit: int = Field(100, ge=1, le=1000)
-    enabled: bool | None = Field(
-        None, description="Записывать категории/теги в Zammad (по умолчанию false)"
+    limit: int = Field(
+        100,
+        ge=1,
+        le=1000,
+        description="Максимум ещё не синхронизированных тикетов, от 1 до 1000, по умолчанию 100. Выборка по возрастанию ID.",
     )
-    digital_products_tag: str | None = None
-    duplicate_tag: str | None = None
+    enabled: bool | None = Field(
+        None,
+        description="true разрешает запись во внешний Zammad, false отключает внешние вызовы. При пропуске используется ZAMMADAI_WRITE_ENABLED. В обоих режимах выставляется zammad_synced_at в DWH.",
+    )
+    digital_products_tag: str | None = Field(
+        None,
+        description="Поле принимается для совместимости, но обработчик его не использует. Тег цифрового продукта берётся из настроек сервера.",
+    )
+    duplicate_tag: str | None = Field(
+        None,
+        description="Поле принимается для совместимости, но обработчик его не использует. Тег дубликата берётся из настроек сервера.",
+    )
 
 
 class SyncResponse(BaseModel):
@@ -65,11 +108,26 @@ class SyncResponse(BaseModel):
 
 
 class MonitorRequest(BaseModel):
-    alerts_enabled: bool | None = None
-    bitrix_base_url: str | None = None
-    bitrix_token: str | None = None
-    bitrix_chat_id: str | None = None
-    send_test: bool = Field(False, description="Отправить тестовый алерт в Bitrix24")
+    alerts_enabled: bool | None = Field(
+        None,
+        description="Разрешить отправку обычных уведомлений в Bitrix24 для этого запуска. При пропуске используется BITRIX_ALERTS_ENABLED. Отключение не отменяет запись в журнал и не блокирует send_test.",
+    )
+    bitrix_base_url: str | None = Field(
+        None,
+        description="Базовый URL портала Bitrix24 без пути вебхука. При пропуске используется BITRIX_BASE_URL.",
+    )
+    bitrix_token: str | None = Field(
+        None,
+        description="Секрет входящего вебхука или пара ID владельца и секрета через косую черту. Лучше не передавать параметр и использовать BITRIX_TOKEN на сервере.",
+    )
+    bitrix_chat_id: str | None = Field(
+        None,
+        description="Адресат Bitrix24. Формат chat123 задаёт групповой чат, числовая строка — ID пользователя, пустая строка — владельца вебхука. При пропуске используется BITRIX_CHAT_ID.",
+    )
+    send_test: bool = Field(
+        False,
+        description="При true дополнительно запрашивает отправку тестового сообщения до анализа, даже если alerts_enabled=false. По умолчанию false.",
+    )
 
 
 class MonitorResponse(BaseModel):
@@ -83,20 +141,31 @@ class MonitorResponse(BaseModel):
 
 class BackfillRequest(BaseModel):
     scope: Literal["all", "exam", "lk", "undelivered"] = Field(
-        "all", description="all — ЛК, результаты и возвраты почты, lk — ЛК, exam — результаты, undelivered — только возвраты почты"
+        "all",
+        description="Выбор проходов. all (по умолчанию) — все три, lk — подключение ЛК, включая ЕСИА, exam — запросы результатов по email, undelivered — только Undelivered Mail Returned to Sender.",
     )
-    dry_run: bool = False
+    dry_run: bool = Field(
+        False,
+        description="При true только подсчитать изменения без записи и создания тем. При false (по умолчанию) применить их в DWH.",
+    )
     fix_resolved: bool = Field(
-        True, description="Пересчитать resolved=true, где оператор давал внешний ответ"
+        True,
+        description="Только для exam. При true (по умолчанию) отметить запрос решённым при наличии внешнего ответа оператора. Уже установленное true не сбрасывается.",
     )
-    limit: int = Field(0, ge=0, description="Лимит на каждый проход, 0 = без лимита")
+    limit: int = Field(
+        0,
+        ge=0,
+        description="Максимум кандидатов отдельно в каждой выборке. 0 — без ограничения. Суммарное число исправлений может превышать лимит.",
+    )
 
 
 class BackfillResponse(BaseModel):
     undelivered_updated: int = 0
     undelivered_category_id: int | None = None
     undelivered_subcategory_id: int | None = None
-    lk_updated: int = Field(0, description="Заявки ЛК к исправлению или уже исправленные этим запуском")
+    lk_updated: int = Field(
+        0, description="Заявки ЛК к исправлению или уже исправленные этим запуском"
+    )
     lk_category_id: int | None = None
     lk_subcategory_id: int | None = None
     exam_skipped: bool = False
@@ -109,13 +178,29 @@ class BackfillResponse(BaseModel):
 
 
 class ReviewProposalsRequest(BaseModel):
-    min_count: int = Field(1, ge=1, description="Мин. число тикетов с предложением темы")
-    dry_run: bool = False
-    limit: int = Field(0, ge=0, description="0 = без лимита")
-    llm_delay: float | None = Field(None, ge=0)
+    min_count: int = Field(
+        1,
+        ge=1,
+        description="Минимум тикетов с одним предложением для отправки темы на проверку LLM. По умолчанию 1. Не относится к дополнительной выборке cluster_sample.",
+    )
+    dry_run: bool = Field(
+        False,
+        description="При true вызвать LLM и показать решения без изменения разметки и справочника. По умолчанию false — применить решения.",
+    )
+    limit: int = Field(
+        0,
+        ge=0,
+        description="Максимум групп предложений по убыванию частоты. 0 — без ограничения. Дополнительная выборка cluster_sample обрабатывается отдельно.",
+    )
+    llm_delay: float | None = Field(
+        None,
+        ge=0,
+        description="Минимальный интервал между началами запросов к Ollama в секундах. 0 отключает задержку для этого запуска. При пропуске используется OLLAMA_DELAY.",
+    )
     cluster_sample: int = Field(
-        450, ge=0,
-        description="Сколько тикетов хвоста «Прочее» кластеризовать (0 — не кластеризовать)",
+        450,
+        ge=0,
+        description="Количество случайных тикетов после LLM без категории для дополнительного поиска повторяющихся тем. По умолчанию 450. При 0 этот этап пропускается.",
     )
 
 
@@ -146,16 +231,74 @@ class StatusResponse(BaseModel):
 
 
 class RefinementRequest(BaseModel):
-    mode: Literal["refine", "audit", "history"] = "refine"
-    dry_run: bool = True
-    request_key: str | None = Field(None, min_length=1, max_length=240)
-    category_id: int | None = Field(None, gt=0)
-    days: int | None = Field(None, gt=0, description="По умолчанию 14 / 90 / вся история")
-    limit: int = Field(0, ge=0)
-    batch_size: int = Field(12, ge=1, le=25)
-    min_subcategory: int = Field(20, ge=2)
-    min_issue: int = Field(10, ge=2)
-    min_days: int = Field(3, ge=1)
-    agreement: float = Field(0.85, ge=0.5, le=1)
-    weekly_limit: int = Field(10, ge=1, le=100)
-    llm_delay: float | None = Field(None, ge=0)
+    mode: Literal["refine", "audit", "history"] = Field(
+        "refine",
+        description="refine (по умолчанию) — обращения без конкретной проблемы за 14 дней. audit — пересмотр в том числе уже детализированных за 90 дней. history — вся подходящая история. Период можно уточнить через days.",
+    )
+    dry_run: bool = Field(
+        True,
+        description="По умолчанию true. Модель вызывается, прогресс и отчёт сохраняются в DWH, разметка и темы не меняются. При false изменения применяются в конце анализа. Для записи после просмотра вызовите POST /zammad-ai/taxonomy/runs/{run_id}/apply без повторного вызова LLM.",
+    )
+    request_key: str | None = Field(
+        None,
+        min_length=1,
+        max_length=240,
+        description="Ключ повторного запроса (1–240 символов). С теми же параметрами возвращает прежний запуск. При других параметрах с тем же ключом — HTTP 409. Без ключа каждый вызов создаёт задание.",
+    )
+    category_id: int | None = Field(
+        None,
+        gt=0,
+        description="Положительный ID одной активной верхнеуровневой категории. При пропуске рассматриваются все активные категории верхнего уровня.",
+    )
+    days: int | None = Field(
+        None,
+        gt=0,
+        description="Сколько последних суток учитывать по времени создания тикета. Положительное число заменяет период режима, в том числе ограничивает history.",
+    )
+    limit: int = Field(
+        0,
+        ge=0,
+        description="Максимум тикетов на всё задание после фильтрации. Первыми отбираются самые новые. 0 — все подходящие.",
+    )
+    batch_size: int = Field(
+        12,
+        ge=1,
+        le=25,
+        description="Максимум тикетов одной категории на пачку (1–25, по умолчанию 12). На пачку приходится запрос к LLM и при наличии предложений ещё один запрос на проверку.",
+    )
+    concurrency: int = Field(
+        2, ge=1, le=16,
+        description="Сколько верхнеуровневых категорий обрабатывать одновременно (1–16, по умолчанию 2). Внутри категории пачки идут последовательно. Число потоков ограничено размером пула БД и числом категорий. Общая задержка llm_delay сохраняется.",
+    )
+    min_subcategory: int = Field(
+        20,
+        ge=2,
+        description="Минимум одобренных обращений для создания новой подкатегории внутри одной категории. По умолчанию 20, не меньше 2.",
+    )
+    min_issue: int = Field(
+        10,
+        ge=2,
+        description="Минимум одобренных обращений для создания конкретной проблемы третьего уровня внутри подкатегории. По умолчанию 10, не меньше 2.",
+    )
+    min_days: int = Field(
+        3,
+        ge=1,
+        description="Минимум разных дат создания одобренных обращений по Москве для новой темы. По умолчанию 3, минимум 1.",
+    )
+    agreement: float = Field(
+        0.85,
+        ge=0.5,
+        le=1,
+        description="Минимальная доля предложений одной группы, одобренных вторым проходом модели. От 0,5 до 1, по умолчанию 0,85 (85%). Это не оценка точности модели.",
+    )
+    weekly_limit: int = Field(
+        10,
+        ge=1,
+        le=100,
+        description="Бюджет новых подкатегорий за последние 7 суток для всех запусков детализации. От 1 до 100, по умолчанию 10. Уже созданные за период вычитаются. Проблемы третьего уровня в лимит не входят.",
+    )
+    llm_delay: float | None = Field(
+        None,
+        ge=0,
+        description="Минимальный интервал между началами запросов к Ollama в секундах. 0 отключает задержку для этого запуска. При пропуске используется OLLAMA_DELAY.",
+    )

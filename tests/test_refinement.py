@@ -130,13 +130,37 @@ def test_postgresql_refine(monkeypatch):
             f"UPDATE {q('taxonomy_runs')} SET status='running' WHERE id=%s",
             (interrupted,),
         )
-        assert ref._batch(interrupted, RefinementRequest(**options), client)
+        assert ref._batch(interrupted, RefinementRequest(**options), client, 1)
         assert ref.status(interrupted)["processed"] == 2
         client.chat.reset_mock()
         http.post(f"/taxonomy/runs/{interrupted}/resume?recover_only=true")
         assert ref.status(interrupted)["processed"] == 4
         assert client.chat.call_count == 2
+        apply_path = f"/taxonomy/runs/{preview['id']}/apply"
+        calls = client.chat.call_count
+        execute(
+            f"UPDATE {q('classifications')} SET category_source='manual' WHERE ticket_id=1"
+        )
+        assert http.post(apply_path).status_code == 409
+        assert not execute(f"SELECT * FROM {q('issue_topics')}")
+        execute(
+            f"UPDATE {q('classifications')} SET category_source='ai' WHERE ticket_id=1"
+        )
+        applied = http.post(apply_path)
+        assert applied.status_code == 200, applied.text
+        assert applied.json()["report"]["applied"] is True
+        assert applied.json()["report"]["tickets"] == 4
+        assert http.post(apply_path).json() == applied.json()
+        history = http.get("/taxonomy/history").json()
+        assert next(r for r in history if r["id"] == preview["id"])["applied"]
+        assert client.chat.call_count == calls
+        assert http.post(f"/taxonomy/runs/{preview['id']}/rollback").json() == {
+            "restored": 4
+        }
+        assert http.post(apply_path).status_code == 409
+        assert http.post("/taxonomy/runs/9999/apply").status_code == 404
         job = launch(dry_run=False)
+        assert http.post(f"/taxonomy/runs/{job['id']}/apply").status_code == 409
         assert job["status"] == "done", job
         assert job["report"]["tickets"] == 4
         assert (
@@ -175,3 +199,73 @@ def test_postgresql_refine(monkeypatch):
         assert not execute(
             f"SELECT * FROM {q('classifications')} WHERE issue_id IS NOT NULL"
         )
+
+        # Старые отчёты не содержали ни контрольной суммы, ни параметра concurrency.
+        execute(
+            f"""UPDATE {q("taxonomy_runs")} SET report=report-'plan_digest'-'applied',
+            options=options-'concurrency' WHERE id=%s""",
+            (interrupted,),
+        )
+        calls = client.chat.call_count
+        assert (
+            http.post(f"/taxonomy/runs/{interrupted}/apply").json()["report"]["tickets"]
+            == 4
+        )
+        assert client.chat.call_count == calls
+
+        # Две категории с одинаковыми названиями предложений не смешиваются.
+        execute(f"""INSERT INTO {q("categories")}(id,name) VALUES(50,'Регистрация');
+            UPDATE {q("classifications")} SET category_id=50,subcategory_id=NULL
+            WHERE ticket_id IN (3,4)""")
+        parallel = launch(concurrency=2, min_days=2, min_subcategory=2)
+        assert parallel["processed"] == parallel["total"] == 4
+        assert parallel["report"]["changes"][0]["parent"] == 50
+        assert parallel["report"]["tickets"] == 2
+
+
+def test_parallel_categories_preserve_order(monkeypatch):
+    from threading import Barrier
+    from collections import Counter
+    from unittest.mock import Mock
+
+    barrier = Barrier(2, timeout=4)
+    batches = Counter()
+    finalized = Mock()
+
+    def execute(sql, params):
+        if "GROUP BY category_id" in sql:
+            return [{"category_id": 1}, {"category_id": 2}]
+
+    def batch(run, options, client, parent):
+        batches[parent] += 1
+        if batches[parent] <= 2:
+            barrier.wait()
+            return True
+        return False
+
+    monkeypatch.setattr(ref.settings.db, "maxconn", 5)
+    monkeypatch.setattr(ref, "OllamaClient", Mock())
+    monkeypatch.setattr(ref, "execute", execute)
+    monkeypatch.setattr(ref, "status", lambda run: {"status": "running"})
+    monkeypatch.setattr(ref, "_batch", batch)
+    monkeypatch.setattr(ref, "_finalize", finalized)
+    ref._run_one(3, RefinementRequest(concurrency=2))
+    assert batches == {1: 3, 2: 3}
+    finalized.assert_called_once_with(3)
+
+
+def test_parallel_failure_does_not_finalize(monkeypatch):
+    def execute(sql, params):
+        if "GROUP BY category_id" in sql:
+            return [{"category_id": 1}, {"category_id": 2}]
+
+    monkeypatch.setattr(ref, "execute", execute)
+    monkeypatch.setattr(ref, "OllamaClient", Mock())
+    monkeypatch.setattr(ref, "status", lambda run: {"status": "running"})
+    monkeypatch.setattr(ref, "_batch", Mock(side_effect=RuntimeError("llm failed")))
+    finish = Mock()
+    monkeypatch.setattr(ref, "_finalize", finish)
+    with pytest.raises(RuntimeError, match="llm failed"):
+        ref._run_one(4, RefinementRequest(concurrency=1))
+    finish.assert_not_called()
+    assert ref._batch.call_count == 1

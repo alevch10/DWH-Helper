@@ -1,8 +1,11 @@
 """Два прохода LLM по одной родительской категории, контрольные точки в DWH."""
 
+import hashlib
 import json
 import re
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Event
 from typing import Literal
 
 from fastapi import HTTPException
@@ -112,7 +115,7 @@ def enqueue(options: RefinementRequest) -> int:
                 (options.request_key,),
             )
             existing = cur.fetchone()
-            if existing["options"] != options.model_dump():
+            if RefinementRequest.model_validate(existing["options"]) != options:
                 raise HTTPException(
                     409, "Этот request_key уже используется с другими параметрами"
                 )
@@ -167,7 +170,7 @@ def status(run: int):
     return rows[0]
 
 
-def _batch(run, options, client):
+def _batch(run, options, client, parent):
     rows = execute(
         f"""SELECT h.ticket_id,h.category_id,c.name,sc.name AS current_sub,
               left(coalesce(nullif(cl.issue_summary,''),cl.problem),600) AS summary
@@ -175,14 +178,12 @@ def _batch(run, options, client):
         JOIN {q("categories")} c ON c.id=h.category_id
         LEFT JOIN {q("categories")} sc ON sc.id=h.old_sub
         LEFT JOIN {q("classifications")} cl ON cl.ticket_id=h.ticket_id AND cl.processed_at=h.classified_at
-        WHERE h.run_id=%s AND NOT h.reviewed
-        ORDER BY h.category_id,h.ticket_id LIMIT %s""",
-        (run, options.batch_size),
+        WHERE h.run_id=%s AND h.category_id=%s AND NOT h.reviewed
+        ORDER BY h.ticket_id LIMIT %s""",
+        (run, parent, options.batch_size),
     )
     if not rows:
         return False
-    parent = rows[0]["category_id"]
-    rows = [r for r in rows if r["category_id"] == parent]
     catalog = execute(
         f"""SELECT sc.name AS subcategory,i.name AS issue
         FROM {q("categories")} sc LEFT JOIN {q("issue_topics")} i
@@ -292,22 +293,66 @@ def _version(cur):
     return int(cur.fetchone()["value"])
 
 
-def _finalize(run, options):
+def _plan_digest(plans, categories, issues):
+    # Помимо количества сверяем конкретные ID тикетов и названия целевых узлов.
+    parents = {p["parent"] for p in plans}
+    paths = sorted(
+        (c["id"], c["parent_id"], c["name"])
+        for c in categories
+        if c["id"] in parents or c["parent_id"] in parents
+    )
+    issue_ids = {p["issue_id"] for p in plans}
+    labels = sorted(
+        (i["id"], i["name"], i["kind"], i["recommendation"])
+        for i in issues
+        if i["id"] in issue_ids
+    )
+    data = json.dumps([plans, paths, labels], sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def apply_preview(run: int) -> dict:
+    """Повторно проверяет сохранённые решения без создания клиента Ollama."""
+    _finalize(run, apply=True)
+    return status(run)
+
+
+def _finalize(run, *, apply=False):
     with get_conn_tx() as cur:
         cur.execute(
-            f"SELECT status FROM {q('taxonomy_runs')} WHERE id=%s FOR UPDATE", (run,)
+            f"SELECT * FROM {q('taxonomy_runs')} WHERE id=%s FOR UPDATE", (run,)
         )
-        if cur.fetchone()["status"] != "running":
+        job = cur.fetchone()
+        if not job:
+            raise HTTPException(404, "Запуск не найден")
+        options = RefinementRequest.model_validate(job["options"])
+        preview = job["report"] or {}
+        if apply:
+            if (
+                job["status"] != "done"
+                or not options.dry_run
+                or job["processed"] != job["total"]
+                or "changes" not in preview
+            ):
+                raise HTTPException(409, "Нужен завершённый пробный запуск")
+            if preview.get("applied"):
+                return
+            options = options.model_copy(update={"dry_run": False})
+        elif job["status"] != "running":
             return
         if not options.dry_run:
-            cur.execute(f"LOCK TABLE {q('categories')} IN SHARE ROW EXCLUSIVE MODE")
-        cur.execute(f"""SELECT id,parent_id,name FROM {q("categories")}
-            WHERE status='active' AND parent_id IS NOT NULL""")
-        subs = cur.fetchall()
+            cur.execute(
+                f"LOCK TABLE {q('categories')}, {q('issue_topics')} IN SHARE ROW EXCLUSIVE MODE"
+            )
+        cur.execute(
+            f"SELECT id,parent_id,name FROM {q('categories')} WHERE status='active'"
+        )
+        categories = cur.fetchall()
+        subs = [r for r in categories if r["parent_id"] is not None]
         cur.execute(f"SELECT * FROM {q('issue_topics')} WHERE active")
         issues = cur.fetchall()
         cur.execute(f"""SELECT coalesce(sum((report->>'created_subcategories')::int),0) AS used
-            FROM {q("taxonomy_runs")} WHERE status='done' AND options->>'dry_run'='false'
+            FROM {q("taxonomy_runs")} WHERE status='done' AND report->>'version' IS NOT NULL
             AND updated_at>=now()-interval '7 days'""")
         available = options.weekly_limit - cur.fetchone()["used"]
         lock = "" if options.dry_run else "FOR UPDATE OF cl,t"
@@ -327,7 +372,31 @@ def _finalize(run, options):
             ORDER BY h.ticket_id {lock}""",
             (run,),
         )
-        plans = list(plan_changes(cur.fetchall(), subs, issues, options, available))
+        rows = cur.fetchall()
+        plans = list(plan_changes(rows, subs, issues, options, available))
+        digest = _plan_digest(plans, categories, issues)
+        if apply:
+            if "plan_digest" in preview:
+                matches = digest == preview["plan_digest"]
+            else:
+                # До появления контрольной суммы в отчётах сохранялись только группы.
+                cur.execute(
+                    f"""SELECT count(*) AS n FROM {q("classification_history")}
+                    WHERE run_id=%s AND proposal IS NOT NULL""",
+                    (run,),
+                )
+                matches = cur.fetchone()["n"] == len(rows) and preview["changes"] == [
+                    {
+                        **{k: v for k, v in plan.items() if k != "ids"},
+                        "tickets": len(plan["ids"]),
+                    }
+                    for plan in plans
+                ]
+            if not matches:
+                raise HTTPException(
+                    409,
+                    "План изменился. Проверьте тикеты, справочник и недельный лимит.",
+                )
         version = _version(cur) if plans and not options.dry_run else None
         created, changes = {}, []
         for plan in plans:
@@ -369,6 +438,8 @@ def _finalize(run, options):
             )
         report = dict(
             version=version,
+            applied=not options.dry_run,
+            plan_digest=digest,
             created_subcategories=len(created),
             created_ids=[i for i in created.values() if i],
             tickets=sum(c["tickets"] for c in changes),
@@ -378,7 +449,7 @@ def _finalize(run, options):
             cur.execute(
                 f"""INSERT INTO {q("taxonomy_log")} (version,action,details)
                 VALUES (%s,'refine',%s)""",
-                (version, Json({"run": run, **report})),
+                (version, Json({"run": run, "from_preview": apply, **report})),
             )
         cur.execute(
             f"""UPDATE {q("taxonomy_runs")} SET status='done',report=%s,updated_at=now()
@@ -487,9 +558,39 @@ def _run_one(run: int, options: RefinementRequest):
             WHERE id=%s AND status='queued'""",
             (run,),
         )
-        while status(run)["status"] == "running":
-            if not _batch(run, options, client):
-                _finalize(run, options)
-                break
+        categories = execute(
+            f"""SELECT category_id FROM {q("classification_history")}
+            WHERE run_id=%s AND NOT reviewed GROUP BY category_id ORDER BY count(*) DESC""",
+            (run,),
+        )
+        # Одна сессия держит блокировку очереди. Оставляем ещё одну для API.
+        workers = max(
+            1, min(options.concurrency, settings.db.maxconn - 2, len(categories))
+        )
+        logger.info(
+            "Детализация #%s: категорий=%s, потоков=%s", run, len(categories), workers
+        )
+        stopped = Event()
+
+        def process_category(parent):
+            try:
+                while not stopped.is_set():
+                    if status(run)["status"] != "running":
+                        stopped.set()
+                        return
+                    if not _batch(run, options, client, parent):
+                        return
+            except Exception:
+                stopped.set()
+                raise
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            tasks = [
+                pool.submit(process_category, c["category_id"]) for c in categories
+            ]
+            for task in as_completed(tasks):
+                task.result()
+        if not stopped.is_set():
+            _finalize(run)
     finally:
         client.client.close()
