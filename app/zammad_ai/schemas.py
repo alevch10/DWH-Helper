@@ -143,3 +143,19 @@ class StatusResponse(BaseModel):
     kb_articles: int = 0
     kb_validated: int = 0
     kb_ai_coverage: int = 0
+
+
+class RefinementRequest(BaseModel):
+    mode: Literal["refine", "audit", "history"] = "refine"
+    dry_run: bool = True
+    request_key: str | None = Field(None, min_length=1, max_length=240)
+    category_id: int | None = Field(None, gt=0)
+    days: int | None = Field(None, gt=0, description="По умолчанию 14 / 90 / вся история")
+    limit: int = Field(0, ge=0)
+    batch_size: int = Field(12, ge=1, le=25)
+    min_subcategory: int = Field(20, ge=2)
+    min_issue: int = Field(10, ge=2)
+    min_days: int = Field(3, ge=1)
+    agreement: float = Field(0.85, ge=0.5, le=1)
+    weekly_limit: int = Field(10, ge=1, le=100)
+    llm_delay: float | None = Field(None, ge=0)

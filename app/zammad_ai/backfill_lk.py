@@ -3,6 +3,7 @@
 import argparse
 import json
 
+from app.zammad_ai.db import init_schema
 from app.zammad_ai.lock import pipeline_lock
 from app.zammad_ai.service import backfill_lk
 
@@ -15,6 +16,8 @@ def main() -> None:
     if args.limit < 0:
         parser.error("--limit не может быть отрицательным")
     with pipeline_lock("process"):
+        if args.apply:
+            init_schema()
         result = backfill_lk(dry_run=not args.apply, limit=args.limit)
     print(json.dumps({"dry_run": not args.apply, **result}))
 

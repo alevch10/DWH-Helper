@@ -343,7 +343,7 @@ def _save_classification(
             ON CONFLICT (ticket_id) DO UPDATE SET
                 category_id = EXCLUDED.category_id,
                 subcategory_id = EXCLUDED.subcategory_id,
-                category_source = 'ai',
+                category_source = 'ai', issue_id = NULL, refinement_id = NULL,
                 problem = EXCLUDED.problem,
                 issue_summary = EXCLUDED.issue_summary,
                 exam_name = EXCLUDED.exam_name,
@@ -454,7 +454,10 @@ def _build_matcher() -> TemplateMatcher[tuple[int, int | None]]:
             ) a ON TRUE
             WHERE cl.handled_by = 'llm' AND cl.status = 'done'
               AND c.status = 'active' AND c.parent_id IS NULL
-              AND (cl.subcategory_id IS NULL OR (sc.status = 'active' AND sc.parent_id = c.id))
+              AND ((sc.status = 'active' AND sc.parent_id = c.id)
+                   OR (cl.subcategory_id IS NULL AND NOT EXISTS (
+                       SELECT 1 FROM {q("categories")} sub
+                       WHERE sub.parent_id=c.id AND sub.status='active')))
             ORDER BY cl.processed_at DESC LIMIT 150"""
     )
     for r in rows:
@@ -545,7 +548,8 @@ def backfill_lk(dry_run: bool = True, limit: int = 0) -> dict:
             cur.execute(
                 f"""UPDATE {q("classifications")}
                     SET category_id = %s, subcategory_id = %s, handled_by = 'regex',
-                        proposed_new = NULL, exam_name = NULL, taxonomy_version = %s
+                        proposed_new = NULL, exam_name = NULL, taxonomy_version = %s,
+                        issue_id = NULL, refinement_id = NULL
                     WHERE ticket_id = ANY(%s)""",
                 (parent, child, version, ids),
             )
@@ -601,6 +605,7 @@ def backfill_undelivered(
                     ON CONFLICT (ticket_id) DO UPDATE SET
                         category_id = EXCLUDED.category_id, subcategory_id = EXCLUDED.subcategory_id,
                         handled_by = 'regex', taxonomy_version = EXCLUDED.taxonomy_version,
+                        issue_id = NULL, refinement_id = NULL,
                         problem = EXCLUDED.problem, status = 'done', processed_at = now(),
                         proposed_new = NULL, exam_name = NULL, error = NULL, attempts = 0
                     WHERE cl.category_source = 'ai'""",
@@ -1182,7 +1187,10 @@ def _check_exam_duplicate(
 def _classify_with_llm(client: OllamaClient, tax_text: str, conv: str) -> dict:
     return client.chat(
         system="Ты — аналитик поддержки медицинской клиники. Классифицируй обращение "
-        "по таксономии (category_id — верхнеуровневая категория). Дай ярлык "
+        "по таксономии (category_id — верхнеуровневая категория). Выбери самую точную "
+        "подходящую подкатегорию этой категории в subcategory_id. Если подкатегория "
+        "не подходит или информации мало, верни null, сохрани категорию и подробно "
+        "укажи отличительные признаки проблемы в issue_summary. Дай ярлык "
         "проблемы в формулировке клиента (problem), суть (issue_summary), "
         "название исследования (exam_name или null), уточняющие вопросы "
         "оператора, итоговый ответ и resolved.\n"
@@ -1221,6 +1229,7 @@ def _mark_duplicate(tid: int, dup_of: int) -> None:
             FROM {q("classifications")} cl WHERE cl.ticket_id = %s
             ON CONFLICT (ticket_id) DO UPDATE SET
                 category_id = EXCLUDED.category_id, subcategory_id = EXCLUDED.subcategory_id,
+                issue_id = NULL, refinement_id = NULL,
                 status = 'done', handled_by = 'duplicate',
                 issue_summary = EXCLUDED.issue_summary, processed_at = now()""",
         (tid, f"Дубликат тикета {dup_of}", dup_of),
@@ -1668,7 +1677,6 @@ def monitor(
 ) -> dict:
     from app.zammad_ai.incidents import detect_tech_incidents
 
-    cfg = settings.zammadai.model_copy()
     bcfg = settings.bitrix.model_copy()
     if alerts_enabled is not None:
         bcfg.alerts_enabled = alerts_enabled

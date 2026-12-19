@@ -1,5 +1,6 @@
 """Схема и запросы для AI-контура Zammad (использует DBRepository DWH Helper)."""
 
+from pathlib import Path
 from typing import Any
 
 from app.config.settings import settings
@@ -42,33 +43,6 @@ CREATE TABLE IF NOT EXISTS {schema}.tickets (
 ALTER TABLE {schema}.tickets ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
 UPDATE {schema}.tickets SET closed_at = (raw->>'close_at')::timestamptz
 WHERE closed_at IS NULL AND raw->>'close_at' IS NOT NULL;
-
-CREATE OR REPLACE VIEW {schema}.v_dashboard_tickets AS
-SELECT t.id AS ticket_id,
-       t.number,
-       t.created_at,
-       date_trunc('day', t.created_at)::date AS created_day,
-       t.closed_at,
-       t.state,
-       t.priority,
-       t.group_name,
-       t.is_spam,
-       t.is_tech,
-       t.is_duplicate,
-       COALESCE(t.is_digital_product, FALSE) AS is_digital_product,
-       c.name AS category,
-       sc.name AS subcategory,
-       cl.exam_name,
-       cl.problem,
-       cl.resolved,
-       t.first_contact_resolution,
-       EXTRACT(EPOCH FROM (t.first_agent_response_at - t.created_at)) / 60.0 AS first_response_minutes,
-       EXTRACT(EPOCH FROM (COALESCE(t.closed_at, CASE WHEN cl.resolved THEN cl.processed_at END) - t.created_at)) / 60.0 AS resolution_minutes
-FROM {schema}.tickets t
-LEFT JOIN {schema}.classifications cl ON cl.ticket_id = t.id AND cl.status = 'done'
-LEFT JOIN {schema}.categories c ON c.id = cl.category_id
-LEFT JOIN {schema}.categories sc ON sc.id = cl.subcategory_id
-WHERE NOT t.is_spam AND NOT t.is_tech AND NOT t.is_duplicate;
 
 CREATE TABLE IF NOT EXISTS {schema}.ticket_articles (
     id BIGINT PRIMARY KEY,
@@ -135,7 +109,10 @@ CREATE TABLE IF NOT EXISTS {schema}.meta (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+
 """
+
+REFINEMENT_DDL = Path(__file__).with_name("refinement.sql").read_text(encoding="utf-8")
 
 
 def q(table: str) -> str:
@@ -147,8 +124,11 @@ def init_schema() -> None:
 
     repo = get_repository()
     schema = settings.zammadai.schema_name
-    repo.execute(DDL.format(schema=schema))
-    repo.execute(KB_DDL.format(schema=schema))
+    # Единая миграция при одновременном старте нескольких DAG и воркеров.
+    from app.zammad_ai.lock import lock_key
+
+    migration = (DDL + KB_DDL + REFINEMENT_DDL).format(schema=schema)
+    repo.execute(f"SELECT pg_advisory_xact_lock({lock_key('schema')});\n" + migration)
 
 
 def execute(sql: str, params: tuple | None = None) -> list[dict[str, Any]]:
@@ -173,6 +153,6 @@ def taxonomy_version() -> int:
 
 
 def bump_version() -> int:
-    v = taxonomy_version() + 1
-    set_meta("taxonomy_version", str(v))
-    return v
+    rows = execute(f"""INSERT INTO {q('meta')} AS m (key,value) VALUES ('taxonomy_version','1')
+        ON CONFLICT (key) DO UPDATE SET value=(m.value::int+1)::text RETURNING value""")
+    return int(rows[0]["value"])

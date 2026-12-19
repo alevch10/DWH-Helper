@@ -1,13 +1,15 @@
 """FastAPI-роутер AI-контура Zammad (вызывается из Airflow HttpOperator)."""
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from datetime import date
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.concurrency import run_in_threadpool
 
 from app.auth.deps import get_current_user
 from app.auth.schemas import User
 from app.config.settings import settings
-from app.zammad_ai import service
+from app.zammad_ai import refinement, service
 from app.zammad_ai.lock import pipeline_lock
 from app.zammad_ai.db import execute, init_schema, q, set_meta, taxonomy_version
 from app.zammad_ai.schemas import (
@@ -19,6 +21,7 @@ from app.zammad_ai.schemas import (
     MonitorResponse,
     ProcessRequest,
     ProcessResponse,
+    RefinementRequest,
     ReviewProposalsRequest,
     ReviewProposalsResponse,
     StatusResponse,
@@ -166,7 +169,7 @@ async def backfill_exam_subcategory(
     """
     p = payload or BackfillRequest()
     with pipeline_lock("process"):
-        if not p.dry_run and p.scope in ("exam", "all"):
+        if not p.dry_run:
             await run_in_threadpool(init_schema)
         try:
             return await run_in_threadpool(
@@ -201,3 +204,69 @@ async def status_pipeline(
         "enabled": settings.zammadai.enabled,
         "taxonomy_version": taxonomy_version(),
     }
+
+
+@router.post("/taxonomy/refine", status_code=202)
+def start_refinement(
+    payload: RefinementRequest, background: BackgroundTasks,
+    _: User = Depends(require_pipeline_access),
+) -> dict:
+    """Запустить уточнение новых тикетов, аудит или полный пересмотр истории."""
+    init_schema()
+    run = refinement.enqueue(payload)
+    background.add_task(refinement.work, run)
+    return refinement.status(run)
+
+
+@router.get("/taxonomy/runs/{run_id}")
+def refinement_status(run_id: int, _: User = Depends(require_pipeline_access)) -> dict:
+    return refinement.status(run_id)
+
+
+@router.get("/taxonomy/history")
+def refinement_history(
+    limit: int = Query(20, ge=1, le=200), _: User = Depends(require_pipeline_access),
+) -> list[dict]:
+    return execute(f"""SELECT id,status,options,total,processed,error,started_at,updated_at,
+        report->'tickets' AS changed FROM {q('taxonomy_runs')} ORDER BY id DESC LIMIT %s""", (limit,))
+
+
+@router.post("/taxonomy/runs/{run_id}/pause")
+def pause_refinement(run_id: int, _: User = Depends(require_pipeline_access)) -> dict:
+    execute(f"""UPDATE {q('taxonomy_runs')} SET status='paused',updated_at=now()
+        WHERE id=%s AND status IN ('queued','running')""", (run_id,))
+    return refinement.status(run_id)
+
+
+@router.post("/taxonomy/runs/{run_id}/resume", status_code=202)
+def resume_refinement(
+    run_id: int, background: BackgroundTasks, recover_only: bool = False,
+    _: User = Depends(require_pipeline_access),
+) -> dict:
+    """recover_only восстанавливает воркер после перезапуска, сохраняя ручную паузу."""
+    if not recover_only:
+        execute(f"""UPDATE {q('taxonomy_runs')} SET status='queued',error=NULL,updated_at=now()
+            WHERE id=%s AND status IN ('paused','failed')""", (run_id,))
+    result = refinement.status(run_id)
+    if result["status"] in ("queued", "running"):
+        background.add_task(refinement.work, run_id)
+    return result
+
+
+@router.post("/taxonomy/runs/{run_id}/rollback")
+def rollback_refinement(run_id: int, _: User = Depends(require_pipeline_access)) -> dict:
+    with pipeline_lock("process"):
+        return refinement.rollback(run_id)
+
+
+@router.get("/insights/weekly")
+def weekly_insights(
+    week: date | None = None, limit: int = Query(30, ge=1, le=500),
+    _: User = Depends(require_pipeline_access),
+) -> list[dict]:
+    """Топ по обращениям за неделю с понедельника. По умолчанию последняя полная неделя."""
+    return execute(f"""SELECT * FROM {q('v_topic_metrics_weekly')}
+        WHERE week_start=date_trunc('week',coalesce(%s::date,
+            (now() AT TIME ZONE 'Europe/Moscow')::date-7)::timestamp)::date
+        ORDER BY tickets DESC,change_tickets DESC,category_id,subcategory_id,issue_id LIMIT %s""",
+        (week, limit))
