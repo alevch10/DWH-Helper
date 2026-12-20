@@ -3,7 +3,7 @@
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class ExtractRequest(BaseModel):
@@ -231,10 +231,25 @@ class StatusResponse(BaseModel):
 
 
 class RefinementRequest(BaseModel):
-    mode: Literal["refine", "audit", "history"] = Field(
+    mode: Literal["refine", "audit", "history", "topics"] = Field(
         "refine",
-        description="refine (по умолчанию) — обращения без конкретной проблемы за 14 дней. audit — пересмотр в том числе уже детализированных за 90 дней. history — вся подходящая история. Период можно уточнить через days.",
+        description="refine (по умолчанию) — обращения без конкретной проблемы за 14 дней. audit — пересмотр в том числе уже детализированных за 90 дней. history — вся подходящая история. topics — последовательная проверка целых подкатегорий за всю историю, сначала непроверенные, затем давно проверенные, при равной дате сначала крупные.",
     )
+    topic_limit: int = Field(
+        1, ge=1, le=100,
+        description="Только topics. Сколько подкатегорий разобрать последовательно за запуск (1–100). По умолчанию одну.",
+    )
+    revisit_days: int = Field(
+        7, ge=0,
+        description="Только topics. Сколько суток после создания или проверки пропускать тему. По умолчанию 7. При 0 остаётся сортировка по давности.",
+    )
+
+    @model_validator(mode="after")
+    def check_topic_scope(self):
+        if self.mode == "topics" and (self.days is not None or self.limit):
+            raise ValueError("Для topics нужны days=null и limit=0. Используйте topic_limit.")
+        return self
+
     dry_run: bool = Field(
         True,
         description="По умолчанию true. Модель вызывается, прогресс и отчёт сохраняются в DWH, разметка и темы не меняются. При false изменения применяются в конце анализа. Для записи после просмотра вызовите POST /zammad-ai/taxonomy/runs/{run_id}/apply без повторного вызова LLM.",
@@ -243,7 +258,7 @@ class RefinementRequest(BaseModel):
         None,
         min_length=1,
         max_length=240,
-        description="Ключ повторного запроса (1–240 символов). С теми же параметрами возвращает прежний запуск. При других параметрах с тем же ключом — HTTP 409. Без ключа каждый вызов создаёт задание.",
+        description="Ключ повторного запроса (1–240 символов). С теми же параметрами возвращает прежний запуск. При других параметрах с тем же ключом — HTTP 409. При пропуске или null каждый вызов создаёт новое задание и возвращает сгенерированный UUID.",
     )
     category_id: int | None = Field(
         None,
@@ -264,11 +279,11 @@ class RefinementRequest(BaseModel):
         12,
         ge=1,
         le=25,
-        description="Максимум тикетов одной категории на пачку (1–25, по умолчанию 12). На пачку приходится запрос к LLM и при наличии предложений ещё один запрос на проверку.",
+        description="Максимум тикетов одной категории на пачку (1–25, по умолчанию 12). На пачку приходится запрос к LLM и при наличии предложений ещё один запрос на проверку. Если после трёх попыток JSON модели не разбирается, пачка делится пополам вплоть до одного тикета.",
     )
     concurrency: int = Field(
         2, ge=1, le=16,
-        description="Сколько верхнеуровневых категорий обрабатывать одновременно (1–16, по умолчанию 2). Внутри категории пачки идут последовательно. Число потоков ограничено размером пула БД и числом категорий. Общая задержка llm_delay сохраняется.",
+        description="Сколько верхнеуровневых категорий обрабатывать одновременно (1–16, по умолчанию 2). Внутри категории пачки идут последовательно. Число потоков ограничено размером пула БД и числом категорий. Общая задержка llm_delay сохраняется. В topics всегда один поток для строгого порядка тем.",
     )
     min_subcategory: int = Field(
         20,

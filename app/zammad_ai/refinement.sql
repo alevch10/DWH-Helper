@@ -10,6 +10,11 @@ CREATE TABLE IF NOT EXISTS {schema}.taxonomy_runs (
     started_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+-- Существующие темы остаются без даты до первой проверки.
+ALTER TABLE {schema}.categories ADD COLUMN IF NOT EXISTS updated_at timestamptz;
+ALTER TABLE {schema}.categories ALTER COLUMN updated_at SET DEFAULT now();
+ALTER TABLE {schema}.taxonomy_runs ADD COLUMN IF NOT EXISTS topics jsonb;
+
 CREATE TABLE IF NOT EXISTS {schema}.issue_topics (
     id bigserial PRIMARY KEY,
     subcategory_id int NOT NULL REFERENCES {schema}.categories(id),

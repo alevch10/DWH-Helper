@@ -21,6 +21,14 @@ _local_lock = threading.Lock()
 _local_last_call = 0.0
 
 
+class OllamaChatError(RuntimeError):
+    """Безопасная диагностика без текста запроса, ответа и адреса сервера."""
+
+
+class OllamaModelJSONError(OllamaChatError):
+    """Получен ответ API, но JSON внутри сообщения модели не разобран."""
+
+
 class OllamaClient:
     def __init__(self, cfg=None, rate_limit_table: str | None = None) -> None:
         self.cfg = cfg or settings.ollama
@@ -92,18 +100,39 @@ class OllamaClient:
         if schema is not None:
             payload["format"] = schema
 
-        last_err: Exception | None = None
+        if retries < 1:
+            raise ValueError("Нужна хотя бы одна попытка")
         for attempt in range(1, retries + 1):
+            phase = "HTTP"
+            truncated = False
             try:
                 r = self.client.post(f"{self.base_url}/api/chat", json=payload)
                 r.raise_for_status()
-                content = r.json()["message"]["content"]
+                phase = "ответ API"
+                body = r.json()
+                truncated = body.get("done_reason") == "length"
+                content = body["message"]["content"]
+                phase = "ответ модели"
                 if schema is None:
                     return content
                 return json.loads(content)
             except Exception as e:
-                last_err = e
-                wait = 10 * attempt
-                logger.warning("Ollama попытка %d/%d: %s", attempt, retries, e)
-                time.sleep(wait)
-        raise RuntimeError(f"Ollama недоступна: {last_err}")
+                reason = type(e).__name__
+                if isinstance(e, httpx.HTTPStatusError):
+                    reason = f"HTTP {e.response.status_code}"
+                elif isinstance(e, json.JSONDecodeError):
+                    reason += f" (позиция {e.pos})"
+                if truncated:
+                    reason += ", done_reason=length"
+                detail = f"{phase} — {reason}"
+                logger.warning("Ollama попытка %d/%d: %s", attempt, retries, detail)
+                if attempt == retries:
+                    error_type = (
+                        OllamaModelJSONError
+                        if phase == "ответ модели" and isinstance(e, json.JSONDecodeError)
+                        else OllamaChatError
+                    )
+                    raise error_type(
+                        f"Ollama, попытка {attempt}/{retries}, {detail}"
+                    ) from e
+                time.sleep(10 * attempt)

@@ -74,7 +74,11 @@ def test_thresholds_scope_and_reuse():
 @pytest.mark.skipif(
     os.getenv("REFINE_CHECK") != "yes", reason="Нужен изолированный PostgreSQL"
 )
-def test_postgresql_refine(monkeypatch):
+def test_postgresql_refine(monkeypatch, caplog):
+    from uuid import UUID
+    from time import monotonic
+
+    caplog.set_level("INFO", logger=ref.__name__)
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from app.zammad_ai import router
@@ -111,6 +115,17 @@ def test_postgresql_refine(monkeypatch):
             assert resp.status_code == 202, resp.text
             return ref.status(resp.json()["id"])
 
+        auto = launch(request_key=None)
+        assert UUID(auto["request_key"]).version == 4
+        assert auto["request_key"] == auto["options"]["request_key"]
+        assert launch(request_key=auto["request_key"])["id"] == auto["id"]
+        assert launch()["request_key"] != auto["request_key"]
+        assert http.get("/taxonomy/history").json()[0]["request_key"]
+        assert "пачка 1/2" in caplog.text
+        assert "пачка 2/2" in caplog.text
+        assert "прогресс 4/4 (100.00%)" in caplog.text
+        assert "одобрено=2, отклонено=0" in caplog.text
+        assert "Нет кода" not in caplog.text
         preview = launch(request_key="preview")
         assert preview["status"] == "done", preview
         assert preview["report"]["tickets"] == preview["total"] == 4
@@ -130,10 +145,21 @@ def test_postgresql_refine(monkeypatch):
             f"UPDATE {q('taxonomy_runs')} SET status='running' WHERE id=%s",
             (interrupted,),
         )
-        assert ref._batch(interrupted, RefinementRequest(**options), client, 1)
+        assert ref._batch(
+            interrupted,
+            RefinementRequest(**options),
+            client,
+            1,
+            batch_no=1,
+            batches=2,
+            started=monotonic(),
+            initial=0,
+        )
         assert ref.status(interrupted)["processed"] == 2
         client.chat.reset_mock()
+        caplog.clear()
         http.post(f"/taxonomy/runs/{interrupted}/resume?recover_only=true")
+        assert "пачка 2/2" in caplog.text and "пачка 1/2" not in caplog.text
         assert ref.status(interrupted)["processed"] == 4
         assert client.chat.call_count == 2
         apply_path = f"/taxonomy/runs/{preview['id']}/apply"
@@ -234,9 +260,9 @@ def test_parallel_categories_preserve_order(monkeypatch):
 
     def execute(sql, params):
         if "GROUP BY category_id" in sql:
-            return [{"category_id": 1}, {"category_id": 2}]
+            return [{"category_id": i, "done": 0, "total": 24} for i in (1, 2)]
 
-    def batch(run, options, client, parent):
+    def batch(run, options, client, parent, **progress):
         batches[parent] += 1
         if batches[parent] <= 2:
             barrier.wait()
@@ -257,7 +283,7 @@ def test_parallel_categories_preserve_order(monkeypatch):
 def test_parallel_failure_does_not_finalize(monkeypatch):
     def execute(sql, params):
         if "GROUP BY category_id" in sql:
-            return [{"category_id": 1}, {"category_id": 2}]
+            return [{"category_id": i, "done": 0, "total": 24} for i in (1, 2)]
 
     monkeypatch.setattr(ref, "execute", execute)
     monkeypatch.setattr(ref, "OllamaClient", Mock())
@@ -269,3 +295,211 @@ def test_parallel_failure_does_not_finalize(monkeypatch):
         ref._run_one(4, RefinementRequest(concurrency=1))
     finish.assert_not_called()
     assert ref._batch.call_count == 1
+
+
+def test_refinement_stage_logs_without_ticket_text(caplog):
+    caplog.set_level("INFO", logger=ref.__name__)
+    client = Mock()
+    client.chat.side_effect = [
+        {"items": [dict(index=1, **proposal())]},
+        {"approved": [1]},
+    ]
+    records = [{"text": "Приватный текст"}]
+    ref.analyze(client, "Категория", [], records, label="Запуск #10")
+    assert "Запуск #10 | LLM 1/2 — анализ: начало" in caplog.text
+    assert "LLM 2/2 — проверка предложений (1): завершено" in caplog.text
+    client.chat.side_effect = RuntimeError("Приватный текст")
+    with pytest.raises(RuntimeError):
+        ref.analyze(client, "Категория", [], records, label="Запуск #11")
+    assert "Запуск #11 | LLM 1/2 — анализ: ошибка RuntimeError" in caplog.text
+    assert "Приватный текст" not in caplog.text
+
+
+def test_failed_run_saves_safe_ollama_diagnostics(monkeypatch, caplog):
+    from unittest.mock import MagicMock, call
+
+    from app.db import repository
+    from app.ollama import client as ollama
+
+    repo = MagicMock()
+    cursor = (
+        repo.get_raw_connection.return_value.cursor.return_value.__enter__.return_value
+    )
+    cursor.fetchone.return_value = {"acquired": True}
+    monkeypatch.setattr(repository, "get_repository", lambda: repo)
+    execute = Mock(side_effect=[[{"id": 1, "options": {}}], None])
+    monkeypatch.setattr(ref, "execute", execute)
+    sleep = Mock()
+    monkeypatch.setattr(ollama.time, "sleep", sleep)
+    monkeypatch.setattr(ollama.httpx, "Client", Mock())
+    client = ollama.OllamaClient()
+    monkeypatch.setattr(client, "_wait_turn", Mock())
+    client.client.post.return_value.json.return_value = {
+        "message": {"content": '{"items":["Приватный текст'},
+        "done_reason": "length",
+    }
+
+    def broken_batch(run, options):
+        ref.analyze(client, "Категория", [], [], label="категория 2 | пачка 3/5")
+
+    monkeypatch.setattr(ref, "_run_one", broken_batch)
+    ref.work(1)
+    sql, (error, run) = execute.call_args.args
+    assert "status='failed'" in sql and run == 1
+    assert "категория 2 | пачка 3/5 | LLM 1/2" in error
+    assert "3/3, ответ модели — JSONDecodeError" in error
+    assert "done_reason=length" in error
+    assert "Приватный текст" not in error + caplog.text
+    assert sleep.call_args_list == [call(10), call(20)]
+
+
+@pytest.mark.parametrize("review", [False, True])
+def test_split_model_json_error_preserves_ticket_indices(review):
+    import json
+
+    client = Mock()
+    one = {"items": [dict(index=1, **proposal())]}
+    client.chat.side_effect = ([one] if review else []) + [
+        ref.OllamaModelJSONError("JSONDecodeError"),
+        one,
+        {"approved": []},
+        ref.OllamaModelJSONError("JSONDecodeError"),
+        {"items": []},
+        one,
+        {"approved": [1]},
+    ]
+    records = [{"index": i, "text": str(i)} for i in range(1, 4)]
+    proposals, approved = ref.analyze(client, "Категория", [], records)
+    assert proposals == {1: proposal(), 3: proposal()}
+    assert approved == {3}
+    request = json.loads(client.chat.call_args_list[-2].kwargs["user"])
+    assert request["tickets"] == [{"index": 1, "text": "3"}]
+    assert records[-1]["index"] == 3
+
+
+def test_no_split_on_transport_error_or_single_ticket():
+    for error, size in [
+        (ref.OllamaChatError("HTTP 503"), 3),
+        (ref.OllamaModelJSONError("JSONDecodeError"), 1),
+    ]:
+        client = Mock()
+        client.chat.side_effect = error
+        with pytest.raises(RuntimeError, match=str(error)):
+            ref.analyze(client, "Категория", [], [{}] * size)
+        assert client.chat.call_count == 1
+
+
+@pytest.mark.parametrize("extra", [{"days": 5}, {"limit": 100}, {"topic_limit": 0}])
+def test_topics_requires_whole_subcategories(extra):
+    with pytest.raises(ValueError):
+        RefinementRequest(mode="topics", **extra)
+
+
+@pytest.mark.skipif(
+    os.getenv("REFINE_CHECK") != "yes", reason="Нужен изолированный PostgreSQL"
+)
+def test_postgresql_topics(monkeypatch):
+    import json
+    from uuid import uuid4
+
+    from app.config.settings import settings
+    from app.zammad_ai.db import execute, q, init_schema
+
+    monkeypatch.setattr(settings.zammadai, "schema_name", "test_" + uuid4().hex)
+    init_schema()
+    execute(f"""INSERT INTO {q("categories")}(name) VALUES ('Результаты');
+        INSERT INTO {q("categories")}(name,parent_id,updated_at) VALUES
+            ('Мелкая',1,NULL),('Готовые результаты',1,NULL),
+            ('Давняя',1,now()-interval '15 days'),('Ещё старше',1,now()-interval '30 days');
+        INSERT INTO {q("tickets")}(id,created_at)
+            SELECT i,now()-i*interval '1 day' FROM generate_series(1,15) i;
+        INSERT INTO {q("classifications")}(ticket_id,category_id,subcategory_id,problem)
+            SELECT i,1,CASE WHEN i<3 THEN 2 WHEN i<9 THEN 3 WHEN i<15 THEN 4 ELSE 5 END,
+                   CASE WHEN i<7 THEN 'Когда?' ELSE 'Нет в ЛК' END FROM generate_series(1,15) i;""")
+    init_schema()
+    client = Mock()
+    seen = []
+
+    def chat(**kw):
+        if "approved" in kw["schema"]["properties"]:
+            return {"approved": [1, 2]}
+        records = json.loads(kw["user"])["tickets"]
+        assert len({r["current"] for r in records}) == 1
+        seen.append(records[0]["current"])
+        return {
+            "items": [
+                dict(
+                    proposal(),
+                    index=r["index"],
+                    subcategory="Запрос сроков готовности"
+                    if r["text"] == "Когда?"
+                    else "Не видны результаты в ЛК",
+                )
+                for r in records
+            ]
+        }
+
+    client.chat.side_effect = chat
+    monkeypatch.setattr(ref, "OllamaClient", lambda *a, **kw: client)
+    opts = RefinementRequest(
+        mode="topics",
+        batch_size=2,
+        min_days=1,
+        min_subcategory=2,
+        min_issue=2,
+        weekly_limit=1,
+    )
+    run = ref.enqueue(opts)
+    assert ref.status(run)["topics"][0]["id"] == 3
+    reserved = ref.enqueue(opts)
+    assert ref.status(reserved)["topics"][0]["id"] == 2
+    ref._run_one(run, opts)
+    assert seen == ["Готовые результаты"] * 3
+    report = ref.status(run)["report"]
+    assert report["renames"][0]["name"] == "Запрос сроков готовности"
+    assert report["created_subcategories"] == 1
+    assert report["checked_at"] is None
+    assert (
+        execute(f"SELECT updated_at FROM {q('categories')} WHERE id=3")[0]["updated_at"]
+        is None
+    )
+    calls = client.chat.call_count
+    applied = ref.apply_preview(run)
+    assert client.chat.call_count == calls
+    assert applied["report"]["checked_at"]
+    assert (
+        execute(f"SELECT name FROM {q('categories')} WHERE id=3")[0]["name"]
+        == "Запрос сроков готовности"
+    )
+    assert (
+        execute(
+            f"SELECT count(*) AS n FROM {q('classifications')} WHERE subcategory_id=3"
+        )[0]["n"]
+        == 4
+    )
+    assert execute(f"SELECT updated_at FROM {q('categories')} WHERE id=6")[0][
+        "updated_at"
+    ]
+    next_opts = opts.model_copy(update={"topic_limit": 5, "dry_run": False})
+    second = ref.enqueue(next_opts)
+    assert [t["id"] for t in ref.status(second)["topics"]] == [5, 4]
+    client.chat.side_effect = lambda **kw: {"items": []}
+    ref._run_one(second, next_opts)
+    assert ref.status(second)["report"]["checked_at"]
+    assert ref.status(ref.enqueue(opts))["total"] == 0
+    assert ref.rollback(run)["restored"] == 6
+    execute(
+        f"""UPDATE {q("classifications")} SET category_source='manual' WHERE ticket_id=8"""
+    )
+    protected = ref.enqueue(opts)
+    assert ref.status(protected)["topics"][0]["name"] == "Готовые результаты"
+    client.chat.side_effect = chat
+    ref._run_one(protected, opts)
+    preview = ref.status(protected)
+    assert preview["total"] == 5
+    assert preview["report"]["renames"] == []
+    assert preview["report"]["tickets"] == 4
+    execute(f"UPDATE {q('categories')} SET updated_at=now() WHERE id=3")
+    with pytest.raises(ref.HTTPException) as error:
+        ref.apply_preview(protected)
+    assert error.value.status_code == 409
