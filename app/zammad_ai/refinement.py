@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 from psycopg2.extras import Json
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.config.logger import get_logger
 from app.config.settings import settings
@@ -64,6 +64,19 @@ def _key(text):
     return " ".join(text.casefold().split())
 
 
+class _InvalidReply(ValueError):
+    """Ошибка содержимого ответа без текста обращения или ответа модели."""
+
+
+def _validate_reply(schema, data):
+    try:
+        return schema.model_validate(data)
+    except ValidationError as exc:
+        # В loc могут оказаться произвольные ключи, поэтому сохраняем только тип.
+        code = exc.errors(include_input=False, include_context=False)[0]["type"]
+        raise _InvalidReply(f"нарушена схема {schema.__name__} ({code})") from exc
+
+
 class _RefinementChatError(RuntimeError):
     """Контекст пачки и безопасная причина отказа Ollama для поля error."""
 
@@ -74,6 +87,8 @@ def _stage(label, stage):
     logger.info("%s | %s: начало", label, stage)
     try:
         yield
+    except _InvalidReply as exc:
+        raise _InvalidReply(f"{label} | {stage} | {exc}") from exc
     except Exception as exc:
         # Текст исключения валидации может содержать ответ модели и данные пациента.
         reason = str(exc) if isinstance(exc, OllamaChatError) else type(exc).__name__
@@ -91,19 +106,24 @@ def _stage(label, stage):
 
 
 def analyze(client, category, catalog, records, *, label="Детализация", rethink=False):
-    """При неразбираемом JSON повторяем оба этапа на меньших частях пачки."""
+    """Повторяем оба этапа на меньших частях при ошибке формата ответа."""
     try:
         return _analyze_once(
             client, category, catalog, records, label=label, rethink=rethink
         )
-    except _RefinementChatError as exc:
-        if len(records) <= 1 or not isinstance(exc.__cause__, OllamaModelJSONError):
+    except (_InvalidReply, _RefinementChatError) as exc:
+        if isinstance(exc, _RefinementChatError) and not isinstance(
+            exc.__cause__, OllamaModelJSONError
+        ):
             raise
+        if len(records) <= 1:
+            raise
+        reason = str(exc)
 
     mid = len(records) // 2
     logger.warning(
-        "%s | Некорректный JSON модели, повторяем по частям (%d + %d)",
-        label,
+        "%s | повторяем по частям (%d + %d)",
+        reason,
         mid,
         len(records) - mid,
     )
@@ -148,14 +168,20 @@ def _analyze_once(client, category, catalog, records, *, label, rethink):
             "используй одинаковые названия. Неясные обращения пропусти. На русском, без ФИО, "
             "контактов, дат, идентификаторов и медицинских подробностей. Укажи тип улучшения "
             "и конкретное действие для продукта или FAQ. Технические причины — гипотезы."
+            f" Используй только index от 1 до {len(records)} из tickets. Для каждого index "
+            "верни не более одного предложения. Не перенумеровывай пропущенные обращения."
             + instruction,
             user=context,
             schema=Suggestions.model_json_schema(),
         )
         proposed = {}
-        for item in Suggestions.model_validate(answer).items:
-            if item.index > len(records) or item.index in proposed:
-                raise ValueError("Некорректная нумерация предложений")
+        seen = set()
+        for item in _validate_reply(Suggestions, answer).items:
+            if item.index > len(records):
+                raise _InvalidReply(f"index вне диапазона 1–{len(records)}")
+            if item.index in seen:
+                raise _InvalidReply(f"повторный index={item.index}")
+            seen.add(item.index)
             if re.search(
                 r"@|https?://|\d{5,}|[\r\n]",
                 " ".join([item.subcategory, item.issue, item.recommendation]),
@@ -175,7 +201,7 @@ def _analyze_once(client, category, catalog, records, *, label, rethink):
             user=context + "\n" + json.dumps(proposed, ensure_ascii=False),
             schema=Review.model_json_schema(),
         )
-        approved = set(Review.model_validate(verdict).approved) & proposed.keys()
+        approved = set(_validate_reply(Review, verdict).approved) & proposed.keys()
     return proposed, approved
 
 
@@ -812,7 +838,9 @@ def work(run: int):
                 _run_one(run, RefinementRequest.model_validate(pending[0]["options"]))
     except Exception as exc:
         error = (
-            str(exc) if isinstance(exc, _RefinementChatError) else type(exc).__name__
+            str(exc)
+            if isinstance(exc, (_RefinementChatError, _InvalidReply))
+            else type(exc).__name__
         )
         logger.error("Детализация #%s: %s", run, error)
         if acquired:

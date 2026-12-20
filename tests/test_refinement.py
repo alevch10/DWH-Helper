@@ -27,7 +27,7 @@ def test_dual_review_excludes_unknown_and_rejected():
     proposals, approved = ref.analyze(client, "Приложение", [], [{}, {}])
     assert approved == {2} and len(proposals) == 2
     client.chat.side_effect = [{"items": [dict(index=8, **proposal())]}]
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="вне диапазона"):
         ref.analyze(client, "Приложение", [], [{}])
 
 
@@ -503,3 +503,41 @@ def test_postgresql_topics(monkeypatch):
     with pytest.raises(ref.HTTPException) as error:
         ref.apply_preview(protected)
     assert error.value.status_code == 409
+
+
+@pytest.mark.parametrize(
+    "bad,reason",
+    [
+        ([{"items": [dict(index=2, **proposal())] * 2}], "повторный index=2"),
+        ([{"items": [dict(index=16, **proposal())]}], "вне диапазона"),
+        ([{"items": [{"index": 0, "secret": "Приватный текст"}]}], "схема Suggestions"),
+        (
+            [{"items": [dict(index=1, **proposal())]}, {"approved": None}],
+            "схема Review",
+        ),
+    ],
+)
+def test_invalid_reply_splits_fifteen_tickets(bad, reason, caplog):
+    import json
+
+    client = Mock()
+    client.chat.side_effect = bad + [
+        {"items": [dict(index=7, **proposal())]},
+        {"approved": [7]},
+        {"items": [dict(index=1, **proposal())]},
+        {"approved": [1]},
+    ]
+    records = [{"index": i} for i in range(1, 16)]
+    proposals, votes = ref.analyze(client, "Категория", [], records, rethink=True)
+    assert set(proposals) == votes == {7, 8}
+    for call, size in zip(client.chat.call_args_list[-4::2], (7, 8), strict=True):
+        assert json.loads(call.kwargs["user"])["tickets"] == records[:size]
+    assert reason in caplog.text and "Приватный текст" not in caplog.text
+
+
+def test_unrelated_value_error_does_not_split():
+    client = Mock()
+    client.chat.side_effect = ValueError("internal")
+    with pytest.raises(ValueError, match="internal"):
+        ref.analyze(client, "Категория", [], [{}, {}])
+    assert client.chat.call_count == 1
