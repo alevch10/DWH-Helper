@@ -2,6 +2,7 @@
 
 import io
 import zipfile
+from unittest.mock import Mock
 from datetime import datetime, timezone
 
 import pytest
@@ -116,7 +117,7 @@ def _fake_update_docs_execute(inserts, updates, candidates):
 
 class _FakeOllama:
     def __init__(self, *a, **kw):
-        pass
+        self.client = Mock()
 
     def chat(self, **kw):
         return {
@@ -237,7 +238,7 @@ async def test_kb_router_service_token_and_write_access(monkeypatch):
     from fastapi.security import HTTPAuthorizationCredentials
     from app.knowledge_base import router
 
-    monkeypatch.setattr(router.settings.zammadai, "service_token", "secret")
+    monkeypatch.setattr(service.settings.zammadai, "service_token", "secret")
 
     creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials="secret")
     user = await router.require_kb_write(None, creds)
@@ -253,3 +254,15 @@ async def test_kb_router_service_token_and_write_access(monkeypatch):
     assert exc.value.status_code == 403
     # read-доступ достаточен для чтения
     assert (await router.require_kb_read(None, bad)).login == "ivanov"
+
+def test_kb_window_closed(monkeypatch):
+    inserts = []
+    monkeypatch.setattr(service, "execute", _fake_update_docs_execute(inserts, [], _CANDIDATES))
+    monkeypatch.setattr(service, "_topic_stats", lambda: [])
+    client = Mock()
+    client.chat.side_effect = service.WindowClosed()
+    monkeypatch.setattr(service, "OllamaClient", lambda *args, **kwargs: client)
+    stats = service.update_docs(stop_at="07:30")
+    assert stats["window_closed"] and not stats["errors"] and not inserts
+    assert client.stop_at == "07:30"
+    client.client.close.assert_called_once()

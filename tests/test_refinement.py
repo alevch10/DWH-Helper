@@ -131,6 +131,29 @@ def test_postgresql_refine(monkeypatch, caplog):
         assert preview["report"]["tickets"] == preview["total"] == 4
         assert launch(request_key="preview")["id"] == preview["id"]
         assert not execute(f"SELECT * FROM {q('issue_topics')}")
+        assert preview["report"]["created_names"] == ["Авторизация"]
+        # Закрытие окна после сохранения первой пачки, возобновление тем же ID.
+        with monkeypatch.context() as m:
+            m.setattr(ref, "window_open", lambda stop: True)
+            m.setattr(router, "window_open", lambda stop: False)
+            chat = client.chat.side_effect
+            client.chat.side_effect = [
+                {"items": []},
+                ref.WindowClosed(),
+            ]
+            night = launch(request_key="airflow:nightly:test", stop_at="07:30")
+            assert night["status"] == "window_paused" and night["processed"] == 2
+            pending = "/taxonomy/history?nightly_pending=true&limit=1"
+            assert http.get(pending).json()[0]["id"] == night["id"]
+            path = f"/taxonomy/runs/{night['id']}/resume?recover_only=true"
+            assert http.post(path).json()["status"] == "window_paused"
+            m.setattr(router, "window_open", lambda stop: True)
+            client.chat.side_effect = chat
+            calls = client.chat.call_count
+            http.post(path)
+            assert ref.status(night["id"])["status"] == "done"
+            assert client.chat.call_count == calls + 2
+            assert http.get(pending).json() == []
         paused_id = ref.enqueue(RefinementRequest(**options))
         assert (
             http.post(f"/taxonomy/runs/{paused_id}/pause").json()["status"] == "paused"
@@ -541,3 +564,41 @@ def test_unrelated_value_error_does_not_split():
     with pytest.raises(ValueError, match="internal"):
         ref.analyze(client, "Категория", [], [{}, {}])
     assert client.chat.call_count == 1
+
+
+def test_night_window_boundaries():
+    from datetime import datetime, timezone
+    from app.ollama.window import window_open
+
+    for hour, minute, expected in [
+        (21, 59, False),
+        (22, 0, True),
+        (4, 29, True),
+        (4, 30, False),
+    ]:
+        now = datetime(2026, 12, 1, hour, minute, tzinfo=timezone.utc)
+        assert window_open("07:30", now) is expected
+        assert window_open(None, now)
+    for invalid in ("00:30", "01:00", "24:00", "07:60"):
+        with pytest.raises(ValueError):
+            RefinementRequest(stop_at=invalid)
+
+
+def test_window_checked_after_wait_and_before_retry(monkeypatch):
+    from app.ollama import client as ollama
+
+    monkeypatch.setattr(ollama.httpx, "Client", Mock())
+    monkeypatch.setattr(ollama.time, "sleep", Mock())
+    client = ollama.OllamaClient()
+    client.stop_at = "07:30"
+    client._wait_turn = Mock()
+    client.client.post.side_effect = TimeoutError
+    monkeypatch.setattr(
+        ollama, "window_open", Mock(side_effect=[True, False, True, True, False])
+    )
+    with pytest.raises(ollama.WindowClosed):
+        client.chat("", "")
+    client.client.post.assert_not_called()
+    with pytest.raises(ollama.WindowClosed):
+        client.chat("", "")
+    assert client.client.post.call_count == 1

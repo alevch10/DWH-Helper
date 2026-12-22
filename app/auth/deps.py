@@ -1,3 +1,5 @@
+from secrets import compare_digest
+
 import httpx
 import jwt
 
@@ -10,6 +12,18 @@ from app.config.logger import get_logger
 
 logger = get_logger(__name__)
 oauth2_scheme = HTTPBearer()
+
+
+def is_pipeline_token(request: Request, supplied: str) -> bool:
+    """Отдельно отмеченные сервисные запросы никогда не проверяем через OAuth."""
+    expected = settings.zammadai.service_token
+    if expected and compare_digest(supplied.encode(), expected.encode()):
+        return True
+    if request is not None and request.headers.get("X-DWH-Auth") == "service":
+        if not expected:
+            raise HTTPException(503, "ZAMMADAI_SERVICE_TOKEN is not configured")
+        raise HTTPException(401, "Invalid Zammad AI service token")
+    return False
 
 
 async def get_current_user(

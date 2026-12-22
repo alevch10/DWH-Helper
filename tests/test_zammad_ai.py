@@ -1223,3 +1223,26 @@ def test_process_route_forwards_concurrency(monkeypatch):
             assert response.json()["total"] == 0
         assert client.post("/zammad-ai/process", json={"concurrency": 17}).status_code == 422
     assert seen == [6, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured,code", [("", 503), ("correct", 401)])
+async def test_service_auth_rejects_without_oauth(monkeypatch, configured, code):
+    from unittest.mock import AsyncMock
+    from fastapi import HTTPException, Request
+    from fastapi.security import HTTPAuthorizationCredentials
+    from app.knowledge_base import router as kb
+    from app.zammad_ai import router
+
+    monkeypatch.setattr(router.settings.zammadai, "enabled", True)
+    monkeypatch.setattr(router.settings.zammadai, "service_token", configured)
+    req = Request({"type": "http", "headers": [(b"x-dwh-auth", b"service")]})
+    creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials="bad-token")
+    oauth = AsyncMock()
+    for module, dep in [(kb, kb.require_kb_write), (router, router.require_pipeline_access)]:
+        monkeypatch.setattr(module, "get_current_user", oauth)
+        with pytest.raises(HTTPException) as exc:
+            await dep(req, creds)
+        assert exc.value.status_code == code
+        assert creds.credentials not in exc.value.detail
+    oauth.assert_not_called()

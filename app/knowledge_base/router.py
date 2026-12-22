@@ -9,9 +9,8 @@ from fastapi.responses import PlainTextResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.concurrency import run_in_threadpool
 
-from app.auth.deps import get_current_user
+from app.auth.deps import get_current_user, is_pipeline_token
 from app.auth.schemas import User
-from app.config.settings import settings
 from app.knowledge_base import service
 from app.knowledge_base.schemas import (
     KBArticleCreate,
@@ -34,8 +33,7 @@ async def require_kb_read(
     request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
 ) -> User:
-    token = settings.zammadai.service_token
-    if token and credentials.credentials == token:
+    if is_pipeline_token(request, credentials.credentials):
         return User(login="airflow", access="write")
     return await get_current_user(request, credentials)
 
@@ -65,7 +63,7 @@ async def update_docs(
         await run_in_threadpool(init_schema)
         return await run_in_threadpool(
             service.update_docs,
-            p.limit, p.only_missing, p.dry_run, p.llm_delay, p.min_tickets,
+            p.limit, p.only_missing, p.dry_run, p.llm_delay, p.min_tickets, p.stop_at,
         )
 
 

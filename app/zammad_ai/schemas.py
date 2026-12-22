@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from app.ollama.window import WINDOW_DESCRIPTION, NightStop
+
 
 class ExtractRequest(BaseModel):
     start_date: date | None = Field(
@@ -231,6 +233,7 @@ class StatusResponse(BaseModel):
 
 
 class RefinementRequest(BaseModel):
+    stop_at: NightStop | None = Field(None, description=WINDOW_DESCRIPTION)
     mode: Literal["refine", "audit", "history", "topics"] = Field(
         "refine",
         description="refine (по умолчанию) — обращения без конкретной проблемы за 14 дней. audit — пересмотр в том числе уже детализированных за 90 дней. history — вся подходящая история. topics — последовательная проверка целых подкатегорий за всю историю, сначала непроверенные, затем давно проверенные, при равной дате сначала крупные.",

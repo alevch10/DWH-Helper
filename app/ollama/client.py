@@ -11,6 +11,8 @@ import time
 
 import httpx
 
+from app.ollama.window import WindowClosed, window_open
+
 from app.config.settings import settings
 from app.config.logger import get_logger
 from app.db.repository import get_repository
@@ -30,6 +32,8 @@ class OllamaModelJSONError(OllamaChatError):
 
 
 class OllamaClient:
+    stop_at: str | None = None
+
     def __init__(self, cfg=None, rate_limit_table: str | None = None) -> None:
         self.cfg = cfg or settings.ollama
         self.rate_limit_table = rate_limit_table
@@ -83,6 +87,8 @@ class OllamaClient:
     def chat(
         self, system: str, user: str, schema: dict | None = None, retries: int = 3
     ) -> dict | str:
+        if not window_open(self.stop_at):
+            raise WindowClosed
         self._wait_turn()
         payload = {
             "model": self.model,
@@ -103,6 +109,9 @@ class OllamaClient:
         if retries < 1:
             raise ValueError("Нужна хотя бы одна попытка")
         for attempt in range(1, retries + 1):
+            # Повторно проверяем после rate limiter и перед каждой повторной попыткой.
+            if not window_open(self.stop_at):
+                raise WindowClosed
             phase = "HTTP"
             truncated = False
             try:

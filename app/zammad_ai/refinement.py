@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from app.config.logger import get_logger
 from app.config.settings import settings
 from app.ollama.client import OllamaChatError, OllamaClient, OllamaModelJSONError
+from app.ollama.window import WindowClosed, window_open
 from app.zammad_ai.db import execute, q
 from app.zammad_ai.lock import lock_key
 from app.zammad_ai.rules import (
@@ -87,6 +88,9 @@ def _stage(label, stage):
     logger.info("%s | %s: начало", label, stage)
     try:
         yield
+    except WindowClosed:
+        logger.info("%s | %s: окно закрыто", label, stage)
+        raise
     except _InvalidReply as exc:
         raise _InvalidReply(f"{label} | {stage} | {exc}") from exc
     except Exception as exc:
@@ -276,7 +280,7 @@ def enqueue(options: RefinementRequest) -> int:
                 WHERE (sc.updated_at IS NULL OR sc.updated_at<=now()-make_interval(days=>%s))
                   AND NOT EXISTS (
                     SELECT 1 FROM {q("taxonomy_runs")} r
-                    WHERE r.status IN ('queued','running','paused')
+                    WHERE r.status IN ('queued','running','paused','window_paused')
                       AND r.topics @> jsonb_build_array(jsonb_build_object('id',sc.id)))
                 GROUP BY sc.id
                 ORDER BY sc.updated_at ASC NULLS FIRST,count(*) DESC,sc.id LIMIT %s
@@ -723,6 +727,13 @@ def _finalize(run, *, apply=False):
             applied=not options.dry_run,
             plan_digest=digest,
             created_subcategories=len(created),
+            created_names=list(
+                dict.fromkeys(
+                    c["subcategory"]
+                    for c in changes
+                    if (c["parent"], _key(c["subcategory"])) in created
+                )
+            ),
             created_ids=[i for i in created.values() if i],
             tickets=sum(c["tickets"] for c in changes),
             changes=changes,
@@ -859,10 +870,32 @@ def work(run: int):
 
 
 def _run_one(run: int, options: RefinementRequest):
+    if not window_open(options.stop_at):
+        _pause_for_window(run)
+        return
+    try:
+        _process_run(run, options)
+    except WindowClosed:
+        _pause_for_window(run)
+
+
+def _pause_for_window(run):
+    execute(
+        f"""UPDATE {q("taxonomy_runs")} SET status='window_paused',updated_at=now()
+        WHERE id=%s AND status IN ('running','queued')""",
+        (run,),
+    )
+    logger.info(
+        "Детализация #%s | окно закрыто, сохранённые пачки останутся в DWH", run
+    )
+
+
+def _process_run(run: int, options: RefinementRequest):
     cfg = settings.ollama.model_copy()
     if options.llm_delay is not None:
         cfg.delay = options.llm_delay
     client = OllamaClient(cfg, rate_limit_table=q("meta"))
+    client.stop_at = options.stop_at
     try:
         execute(
             f"""UPDATE {q("taxonomy_runs")} SET status='running',updated_at=now()
@@ -922,6 +955,8 @@ def _run_one(run: int, options: RefinementRequest):
                     if status(run)["status"] != "running":
                         stopped.set()
                         return
+                    if not window_open(options.stop_at) and batch_no <= batches:
+                        raise WindowClosed
                     if not _batch(
                         run,
                         options,

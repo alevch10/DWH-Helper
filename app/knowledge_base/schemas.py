@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.ollama.window import WINDOW_DESCRIPTION, NightStop
+
 ArticleStatus = Literal["draft", "validated", "archived"]
 
 
@@ -71,6 +73,7 @@ class ValidateRequest(BaseModel):
 
 
 class UpdateDocsRequest(BaseModel):
+    stop_at: NightStop | None = Field(None, description=WINDOW_DESCRIPTION)
     limit: int = Field(0, ge=0, description="0 = настройка kb_update_limit")
     only_missing: bool = Field(
         True,
@@ -82,6 +85,7 @@ class UpdateDocsRequest(BaseModel):
 
 
 class UpdateDocsResponse(BaseModel):
+    window_closed: bool = False
     topics_total: int
     candidates: int
     created: int

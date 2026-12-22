@@ -15,9 +15,10 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from app.auth.deps import get_current_user
+from app.auth.deps import get_current_user, is_pipeline_token
 from app.auth.schemas import User
 from app.config.settings import settings
+from app.ollama.window import window_open
 from app.zammad_ai import refinement, service
 from app.zammad_ai.lock import pipeline_lock
 from app.zammad_ai.db import execute, init_schema, q, set_meta, taxonomy_version
@@ -40,9 +41,9 @@ from app.zammad_ai.schemas import (
 
 router = APIRouter(
     responses={
-        401: {"description": "Не удалось подтвердить токен Яндекс ID."},
+        401: {"description": "Не удалось подтвердить сервисный токен или токен Яндекс ID."},
         403: {"description": "Отсутствует Bearer-токен или нет прав записи."},
-        503: {"description": "Обработка Zammad AI отключена в настройках сервера."},
+        503: {"description": "Zammad AI отключён либо не настроен сервисный токен для Airflow."},
     }
 )
 RUN_ID = Path(
@@ -80,7 +81,7 @@ async def require_pipeline_access(
     cfg = settings.zammadai
     if not cfg.enabled:
         raise HTTPException(status_code=503, detail="Zammad AI pipeline is disabled")
-    if cfg.service_token and credentials.credentials == cfg.service_token:
+    if is_pipeline_token(request, credentials.credentials):
         return User(login="airflow", access="write")
     user = await get_current_user(request, credentials)
     if user.access != "write":
@@ -451,6 +452,7 @@ def refinement_status(
     ошибку и итоговый отчёт. Состояния задания:
 
     - `queued` — в очереди, `running` — выполняется, `paused` — на паузе.
+    - `window_paused` — закончилось окно Ollama. Сохранённые пачки готовы к продолжению.
     - `failed` — проверьте `error`. При исчерпании попыток Ollama указаны категория, пачка,
       этап и причина последней ошибки. Сохраните диагностику перед `resume`, он очищает `error`.
     - `done` — завершено, `rolled_back` — изменения отменены.
@@ -471,6 +473,7 @@ def refinement_status(
     response_description="Последние запуски от новых к старым",
 )
 def refinement_history(
+    nightly_pending: bool = Query(False, description="Только незавершённые ночные задания Airflow, сначала самое старое. Ручная пауза и ошибки исключены."),
     limit: int = Query(
         20,
         ge=1,
@@ -485,12 +488,17 @@ def refinement_history(
     Поле `applied` показывает, был ли результат применён и не отменён.
     Для подробностей запросите `/taxonomy/runs/{run_id}`.
     """
+    if nightly_pending:
+        init_schema()
     return execute(
         f"""SELECT id,request_key,status,options,total,processed,error,started_at,updated_at,
         report->'tickets' AS changed,
         (status='done' AND coalesce((report->>'applied')::boolean,report->>'version' IS NOT NULL)) AS applied
-        FROM {q("taxonomy_runs")} ORDER BY id DESC LIMIT %s""",
-        (limit,),
+        FROM {q("taxonomy_runs")}
+        WHERE NOT %s OR (starts_with(request_key,'airflow:nightly:')
+            AND status IN ('queued','running','window_paused'))
+        ORDER BY id {"ASC" if nightly_pending else "DESC"} LIMIT %s""",
+        (nightly_pending, limit),
     )
 
 
@@ -506,11 +514,11 @@ def pause_refinement(
     """Переводит ожидающее или выполняющееся задание в `paused`. Текущая пачка может завершиться
     и сохранить промежуточный результат. Обработанные пачки сохраняются для продолжения через `resume`.
     Завершённый запуск не отменяется. Возвращает состояние задания, при неизвестном ID — 404.
-    Тело не требуется.
+    Для window_paused заменяет автоматическую паузу ручной. Тело не требуется.
     """
     execute(
         f"""UPDATE {q("taxonomy_runs")} SET status='paused',updated_at=now()
-        WHERE id=%s AND status IN ('queued','running')""",
+        WHERE id=%s AND status IN ('queued','running','window_paused')""",
         (run_id,),
     )
     return refinement.status(run_id)
@@ -528,7 +536,7 @@ def resume_refinement(
     run_id: int = RUN_ID,
     recover_only: bool = Query(
         False,
-        description="При true только восстановить обработку queued и running после перезапуска. При false (по умолчанию) также снять паузу или повторить задание после ошибки.",
+        description="При true восстановить queued и running, а также window_paused в открытом окне. При false (по умолчанию) также снять паузу или повторить задание после ошибки.",
     ),
     _: User = Depends(require_pipeline_access),
 ) -> dict:
@@ -538,7 +546,13 @@ def resume_refinement(
 
     Ответ 202 содержит текущее состояние. При неизвестном ID возвращается 404. Тело не требуется.
     """
-    if not recover_only:
+    current = refinement.status(run_id)
+    if current["status"] == "window_paused" and window_open(current["options"].get("stop_at")):
+        execute(
+            f"""UPDATE {q("taxonomy_runs")} SET status='queued',updated_at=now()
+                WHERE id=%s AND status='window_paused'""", (run_id,),
+        )
+    elif not recover_only:
         execute(
             f"""UPDATE {q("taxonomy_runs")} SET status='queued',error=NULL,updated_at=now()
             WHERE id=%s AND status IN ('paused','failed')""",

@@ -19,6 +19,7 @@ from app.config.settings import settings
 from app.knowledge_base.db import execute, q
 from app.knowledge_base.markdown import parse_markdown, render_markdown
 from app.ollama.client import OllamaClient
+from app.ollama.window import WindowClosed
 
 logger = get_logger(__name__)
 
@@ -427,6 +428,7 @@ def update_docs(
     dry_run: bool = False,
     llm_delay: float | None = None,
     min_tickets: int = 5,
+    stop_at: str | None = None,
 ) -> dict[str, Any]:
     """Этап пайплайна: пересчёт стандартности + черновики статей для тем без документации."""
     cfg = settings.zammadai.model_copy()
@@ -464,6 +466,7 @@ def update_docs(
         return result
 
     client = OllamaClient(ocfg, rate_limit_table=q("meta"))
+    client.stop_at = stop_at
     slugs = _existing_slugs()
     for item in plan:
         try:
@@ -522,7 +525,11 @@ def update_docs(
                     ),
                 )
                 result["updated"] += 1
+        except WindowClosed:
+            result["window_closed"] = True
+            break
         except Exception as e:
             logger.error("KB update-docs, тема %s: %s", item.get("subcategory_name") or item.get("category_name"), e)
             result["errors"] += 1
+    client.client.close()
     return result
