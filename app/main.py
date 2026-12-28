@@ -3,6 +3,7 @@ from fastapi import FastAPI
 from app.config.logger import configure_logging, get_logger
 from app.config.settings import settings
 
+from app.bitrix import polling
 from app.bitrix.router import router as bitrix_router
 from app.db.router import router as db_router
 from app.appmetrica.router import router as appmetrica_router
@@ -41,6 +42,8 @@ app = FastAPI(
 
 @app.on_event("startup")
 async def startup_event():
+    if settings.bitrix.polling_enabled:
+        app.state.bitrix_worker = polling.start()
     logger.info("Starting %s v%s", settings.title, settings.version)
 
 
@@ -67,5 +70,9 @@ app.include_router(s3_router, prefix="/s3", tags=["S3"])
 
 @app.on_event("shutdown")
 async def shutdown_event():
+    if hasattr(app.state, "bitrix_worker"):
+        stop, worker = app.state.bitrix_worker
+        stop.set()
+        worker.join(timeout=8)
     close_repository()
     logger.info("Application shutdown, DB connection pool closed")

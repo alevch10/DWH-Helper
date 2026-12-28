@@ -151,6 +151,8 @@ class ZammadAISettings(BaseModel):
 class BitrixSettings(BaseModel):
     """Bitrix24 alerts and personal chat relay."""
 
+    polling_enabled: bool = False
+    bot_token: str = Field(default="", repr=False)
     bot_webhook_url: str = Field(default="", repr=False)
     event_token: str = Field(default="", repr=False)
     bot_id: str = ""
