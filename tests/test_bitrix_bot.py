@@ -120,3 +120,42 @@ def test_poll(monkeypatch, tmp_path):
     assert client.get("/bitrix/status").json()["offset"] == 123
     assert calls.count("imbot.v2.Chat.Message.send") == 2
     assert calls.count("imbot.v2.Event.get") == 2
+
+
+def test_bitrix_http_error(monkeypatch, caplog):
+    import io
+    import urllib.error
+    import pytest
+    from fastapi import HTTPException
+    from app.bitrix import polling
+
+    monkeypatch.setattr(
+        settings,
+        "bitrix",
+        BitrixSettings(bot_webhook_url="https://portal.example/rest/1/private-key/"),
+    )
+    opener = Mock()
+    monkeypatch.setattr(polling.urllib.request, "build_opener", lambda *_: opener)
+    for status, body, code in [
+        (
+            400,
+            b'{"error":"BOT_NOT_FOUND","error_description":"private-key"}',
+            "BOT_NOT_FOUND",
+        ),
+        (403, b"<html>private-key</html>", "UNKNOWN"),
+        (200, b'{"error":"ACCESS_DENIED"}', "ACCESS_DENIED"),
+    ]:
+        response = urllib.error.HTTPError(
+            "https://portal.example/private-key", status, "error", {}, io.BytesIO(body)
+        )
+        if status == 200:
+            opener.open.side_effect = None
+            opener.open.return_value = response
+        else:
+            opener.open.side_effect = response
+        with pytest.raises(HTTPException) as exc:
+            polling.call("imbot.v2.Event.get")
+        assert exc.value.detail == dict(
+            method="imbot.v2.Event.get", upstream_status=status, error=code
+        )
+        assert "private-key" not in caplog.text

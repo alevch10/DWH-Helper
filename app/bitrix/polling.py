@@ -6,6 +6,7 @@ import re
 import sqlite3
 import threading
 import time
+import urllib.error
 import urllib.request
 from contextlib import closing
 from pathlib import Path
@@ -31,12 +32,39 @@ def call(method, **body):
         {"Content-Type": "application/json"},
     )
     try:
-        with urllib.request.build_opener(NoRedirect).open(req, timeout=7) as response:
-            data = json.load(response)
-        return data["result"]
+        try:
+            response = urllib.request.build_opener(NoRedirect).open(req, timeout=7)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            status = response.getcode()
+            try:
+                data = json.loads(
+                    response.read(65536) if status >= 300 else response.read()
+                )
+            except (ValueError, UnicodeError):
+                data = {}
     except Exception as exc:
         logger.warning("Bitrix %s failed: %s", method, type(exc).__name__)
         raise HTTPException(502, f"Bitrix error: {method}") from None
+
+    if isinstance(data, dict):
+        if status == 200 and "result" in data and not data.get("error"):
+            return data["result"]
+        code = str(data.get("error", ""))
+    else:
+        code = ""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", code) or code in (
+        settings.bitrix.bot_token,
+        url.split("/")[-1],
+        settings.bitrix.event_token,
+        settings.bitrix.client_id,
+    ):
+        code = "UNKNOWN"
+    logger.warning("Bitrix %s failed: HTTP %s error=%s", method, status, code)
+    raise HTTPException(
+        502, {"method": method, "upstream_status": status, "error": code}
+    )
 
 
 def token():
