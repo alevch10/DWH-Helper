@@ -149,7 +149,13 @@ class ZammadAISettings(BaseModel):
 
 
 class BitrixSettings(BaseModel):
-    """Bitrix24 alerts settings."""
+    """Bitrix24 alerts and personal chat relay."""
+
+    bot_webhook_url: str = Field(default="", repr=False)
+    event_token: str = Field(default="", repr=False)
+    bot_id: str = ""
+    recipient_id: str = ""
+    client_id: str = Field(default="", repr=False)
 
     alerts_enabled: bool = False
     base_url: str = "https://tasks.avaclinic.ru"

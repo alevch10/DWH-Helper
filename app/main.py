@@ -3,6 +3,7 @@ from fastapi import FastAPI
 from app.config.logger import configure_logging, get_logger
 from app.config.settings import settings
 
+from app.bitrix.router import router as bitrix_router
 from app.db.router import router as db_router
 from app.appmetrica.router import router as appmetrica_router
 from app.s3.router import router as s3_router
@@ -48,6 +49,7 @@ async def root():
     return {"app": settings.title, "version": settings.version, "status": "running"}
 
 
+app.include_router(bitrix_router, prefix="/bitrix", tags=["Bitrix24"])
 app.include_router(amplitude_router, prefix="/amplitude", tags=["Amplitude"])
 app.include_router(appmetrica_router, prefix="/appmetrica", tags=["AppMetrica"])
 app.include_router(
