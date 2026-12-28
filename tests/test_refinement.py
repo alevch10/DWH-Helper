@@ -602,3 +602,46 @@ def test_window_checked_after_wait_and_before_retry(monkeypatch):
     with pytest.raises(ollama.WindowClosed):
         client.chat("", "")
     assert client.client.post.call_count == 1
+
+
+@pytest.mark.skipif(
+    os.getenv("REFINE_CHECK") != "yes", reason="Нужен изолированный PostgreSQL"
+)
+def test_dashboard_platform_and_exclusions(monkeypatch):
+    from uuid import uuid4
+    from app.config.settings import settings
+    from app.zammad_ai.db import execute, q, init_schema, set_meta
+
+    monkeypatch.setattr(settings.zammadai, "schema_name", "test_" + uuid4().hex)
+    init_schema()
+    execute(f"""INSERT INTO {q("tickets")}(id,app_version,is_spam,is_tech,is_duplicate)
+        VALUES (1,'2.44.0 (ANDROID)',false,false,false),
+               (2,'1.2 ios',false,false,false),
+               (3,NULL,true,false,false),
+               (4,'3.15 (Web)',false,true,false),
+               (5,'unknown',false,false,true),
+               (6,'(ios)',true,false,true),
+               (7,NULL,false,false,false)""")
+    init_schema()
+    sql = f"SELECT ticket_id,platform,app_version,ticket_scope,is_excluded FROM {q('v_dashboard_tickets')} ORDER BY ticket_id"
+    regular = execute(sql)
+    assert [r["ticket_id"] for r in regular] == [1, 2, 7]
+    assert [r["platform"] for r in regular] == ["Android", "iOS", "Не определена"]
+    assert [r["app_version"] for r in regular] == ["2.44.0", "1.2", None]
+    all_rows = execute(sql.replace("v_dashboard_tickets", "v_dashboard_tickets_all"))
+    assert [r["ticket_scope"] for r in all_rows] == [
+        "Основные",
+        "Основные",
+        "Спам",
+        "Технические",
+        "Дубликаты",
+        "Спам",
+        "Основные",
+    ]
+    assert all_rows[3]["platform"] == "Web"
+    assert [r for r in all_rows if not r["is_excluded"]] == regular
+    set_meta("dashboard_include_excluded", "true")
+    init_schema()
+    assert execute(sql) == all_rows
+    set_meta("dashboard_include_excluded", "false")
+    assert execute(sql) == regular

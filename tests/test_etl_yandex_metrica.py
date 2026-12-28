@@ -1,4 +1,5 @@
 import pytest
+from pydantic import ValidationError
 from datetime import date
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -8,6 +9,7 @@ from app.etl.transformer import (
     ProcessingInterrupted,
 )
 from app.db.repository import DBRepository
+from app.yandex_metrika.schemas import MetrikaHitRow
 
 
 # ----------------------------------------------------------------------
@@ -297,3 +299,19 @@ async def test_transaction_rollback_on_db_error(valid_yandex_metrika_config, moc
     assert "DB error" in str(exc.value)
     mock_repo.rollback.assert_called()
     mock_repo.commit.assert_not_called()
+
+
+@pytest.mark.parametrize("length", [3001, 5000])
+def test_metrika_referer_preserved(length):
+    referer = "https://yandex.ru/".ljust(length, "x")
+    row = MetrikaHitRow.model_validate({"referer": referer, "clientID": 123})
+    assert row.referer == referer
+
+
+def test_metrika_referer_over_limit():
+    with pytest.raises(ValidationError) as exc:
+        MetrikaHitRow.model_validate({"referer": "x" * 5001, "clientID": 123})
+    error = exc.value.errors()[0]
+    assert error["loc"] == ("referer",)
+    assert error["type"] == "string_too_long"
+    assert error["ctx"]["max_length"] == 5000
