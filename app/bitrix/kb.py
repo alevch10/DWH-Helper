@@ -28,6 +28,10 @@ def listing(method, **filters):
         )
         if not batch:
             break
+        if "SITE_ID" in filters and any(
+            str(row.get("SITE_ID")) != str(filters["SITE_ID"]) for row in batch
+        ):
+            raise HTTPException(502, "Bitrix returned pages outside the selected site")
         if out and int(batch[0]["ID"]) <= out[-1]["id"]:
             raise HTTPException(502, "Landing pagination failed")
         out.extend(
@@ -105,6 +109,8 @@ def sync():
         if not available or not available[0]["installed_version"]:
             raise HTTPException(503, "Enable pgvector in DWH")
         articles = pages(site)
+        if not articles or not any(page["active"] == "Y" for page in articles):
+            raise HTTPException(409, "No published pages; previous index preserved")
         rows = []
         for page in articles:
             if page["active"] != "Y":

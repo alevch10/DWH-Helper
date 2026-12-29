@@ -56,8 +56,8 @@ def test_pages(monkeypatch):
     api = Mock(
         side_effect=[
             [
-                dict(ID="1", TITLE="Мобильное приложение", ACTIVE="Y"),
-                dict(ID="2", TITLE="Онлайн-запись", ACTIVE="Y"),
+                dict(ID="1", SITE_ID="12", TITLE="Мобильное приложение", ACTIVE="Y"),
+                dict(ID="2", SITE_ID="12", TITLE="Онлайн-запись", ACTIVE="Y"),
             ],
             [],
             [dict(content="<p>Проверка</p>")],
@@ -67,3 +67,15 @@ def test_pages(monkeypatch):
     a, b = kb.pages(12)
     assert list(kb.chunks(a)) == []
     assert list(kb.chunks(b)) == ["Онлайн-запись\nПроверка"]
+
+
+def test_wrong_site(monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(
+        kb, "call", Mock(return_value=[{"ID": "1", "SITE_ID": "11", "TITLE": "other"}])
+    )
+    with pytest.raises(HTTPException) as exc:
+        kb.pages(28)
+    assert exc.value.status_code == 502
