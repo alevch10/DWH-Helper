@@ -3,7 +3,7 @@ from urllib.parse import parse_qsl
 from contextlib import closing
 from pydantic import BaseModel, Field
 from app.auth.deps import require_write
-from app.bitrix import polling, kb, tickets
+from app.bitrix import polling, kb, tickets, robot
 from fastapi import Depends, APIRouter, Request, Response
 from starlette.concurrency import run_in_threadpool
 
@@ -196,11 +196,33 @@ def kb_pages(site_id: int = 0) -> list[dict]:
     return kb.pages(site_id or settings.bitrix.kb_site_id)
 
 
-@router.get("/kb/vector", summary="Доступно ли расширение vector в DWH")
-def vector() -> list[dict]:
+@router.get("/kb/vector", summary="Состояние локального индекса")
+def vector() -> dict:
     return kb.vector_status()
 
 
 @router.post("/kb/sync", summary="Обновить только векторы опубликованных страниц")
 def kb_sync() -> dict[str, int]:
     return kb.sync()
+
+
+class KBQuery(BaseModel):
+    question: str = Field(min_length=2, max_length=3000)
+
+
+class Scenario(KBQuery):
+    history: list[str] = Field(default_factory=list, max_length=5)
+
+
+@router.post("/rag/search", summary="Найти до четырёх опубликованных фрагментов")
+def search(body: KBQuery) -> list[dict]:
+    return kb.search(body.question)
+
+
+@router.post(
+    "/ai/test", summary="Проверить решение без отправки сообщений и изменения задач"
+)
+def simulate(body: Scenario) -> dict:
+    return robot.decide(
+        "\n".join([*body.history, body.question]), len(body.history) // 2
+    )

@@ -62,6 +62,7 @@ def receive(db, bot, uid, mid, text, user=None):
         t = task_info(row[0])
         if int(t["status"]) != 5 and int(t.get("stageId") or 0) != board.get("Закрыто"):
             post(row[0], t, text)
+            robot.enqueue(db, row[0], mid)
             return
         feedback.close(db, key, row[0])
         if (
@@ -92,7 +93,7 @@ def receive(db, bot, uid, mid, text, user=None):
         (*key, tid),
     )
     feedback.accepted(db, key, tid, user or {})
-    robot.process(tid)
+    robot.enqueue(db, tid, mid)
 
 
 def messages(tid, t, after):

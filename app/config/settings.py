@@ -157,6 +157,9 @@ class BitrixSettings(BaseModel):
     project_id: int = 351
     operator_id: int = 0
     employee_creator: bool = False
+    ai_enabled: bool = False
+    ai_pages: str = ""
+    ai_min_score: float = Field(default=0.55, ge=0, le=1)
     kb_site_id: int = 0
     kb_sync_enabled: bool = False
     polling_enabled: bool = False

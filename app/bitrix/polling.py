@@ -232,5 +232,9 @@ def start():
 
     worker = threading.Thread(target=run, name="bitrix-poll", daemon=True)
     worker.start()
+    if settings.bitrix.ai_enabled and settings.bitrix.tickets_enabled:
+        from . import robot
+
+        robot.start(stop)
     logger.info("Bitrix polling enabled, interval=%ss", INTERVAL)
     return stop, worker

@@ -10,7 +10,11 @@ from html import unescape
 import httpx
 from fastapi import HTTPException
 from app.config.settings import settings
-from app.db.repository import get_repository
+import sqlite3
+import hashlib
+import math
+from array import array
+from contextlib import closing
 from .polling import call, DATA
 
 MODEL = "qwen3-embedding:latest"
@@ -54,7 +58,7 @@ def chunks(page):
         "landing.block.getlist",
         scope="GROUP",
         lid=page["id"],
-        params={"edit_mode": False},
+        params={"edit_mode": False, "get_content": True},
     )
     texts = []
     for b in blocks:
@@ -89,53 +93,129 @@ def embed(text):
     return vector
 
 
+def index_path():
+    return DATA / f"kb-{settings.bitrix.kb_site_id}.sqlite3"
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def unit(vector):
+    norm = math.hypot(*vector)
+    if not math.isfinite(norm) or norm == 0:
+        raise HTTPException(502, "Invalid embedding")
+    return array("f", (v / norm for v in vector))
+
+
 def vector_status():
-    return get_repository().execute(
-        "SELECT default_version,installed_version FROM pg_available_extensions WHERE name='vector'"
+    path = index_path()
+    counts = {}
+    if path.exists():
+        with closing(sqlite3.connect(path)) as db:
+            counts = dict(
+                db.execute(
+                    "SELECT page,count(*) FROM chunks WHERE model=? GROUP BY page",
+                    (MODEL,),
+                )
+            )
+    return dict(
+        backend="sqlite-cosine",
+        model=MODEL,
+        site=settings.bitrix.kb_site_id,
+        dimensions=4096,
+        pages=counts,
+        chunks=sum(counts.values()),
     )
+
+
+def published(site):
+    return {
+        p["id"]: p
+        for p in pages(site)
+        if p["active"] == "Y" and not (site == 28 and p["id"] in (304, 305, 306))
+    }
 
 
 def sync():
     site = settings.bitrix.kb_site_id
-    if not site:
-        raise HTTPException(503, "Set BITRIX_KB_SITE_ID")
     DATA.mkdir(exist_ok=True)
     with (DATA / "kb.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise HTTPException(409, "Sync already running")
-        available = vector_status()
-        if not available or not available[0]["installed_version"]:
-            raise HTTPException(503, "Enable pgvector in DWH")
-        articles = pages(site)
-        if not articles or not any(page["active"] == "Y" for page in articles):
-            raise HTTPException(409, "No published pages; previous index preserved")
-        rows = []
-        for page in articles:
-            if page["active"] != "Y":
-                continue
-            for n, text in enumerate(chunks(page)):
-                rows.append((site, page["id"], n, MODEL, str(embed(text))))
-        repo = get_repository()
-        conn = repo.get_raw_connection()
-        try:
-            with conn.cursor() as c:
-                c.execute("CREATE SCHEMA IF NOT EXISTS bitrix_kb")
-                c.execute(
-                    "CREATE TABLE IF NOT EXISTS bitrix_kb.chunks(site bigint,page bigint,part int,model text,embedding vector(4096),PRIMARY KEY(site,page,part))"
-                )
-                c.execute("DELETE FROM bitrix_kb.chunks WHERE site=%s", (site,))
-                c.executemany(
-                    "INSERT INTO bitrix_kb.chunks VALUES (%s,%s,%s,%s,%s::vector)", rows
-                )
-        except Exception:
-            repo.rollback(conn)
-            raise
-        repo.commit(conn)
+        articles = published(site)
+        if not articles:
+            raise HTTPException(409, "No published articles; previous index preserved")
+        with closing(sqlite3.connect(index_path())) as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS chunks(page INTEGER,part INTEGER,model TEXT,hash TEXT,vector BLOB,PRIMARY KEY(page,part))"
+            )
+            rows = []
+            created = 0
+            for page in articles.values():
+                for n, text in enumerate(chunks(page)):
+                    h = digest(text)
+                    old = db.execute(
+                        "SELECT vector FROM chunks WHERE model=? AND hash=?", (MODEL, h)
+                    ).fetchone()
+                    if not old:
+                        created += 1
+                    rows.append(
+                        (
+                            page["id"],
+                            n,
+                            MODEL,
+                            h,
+                            old[0] if old else unit(embed(text)).tobytes(),
+                        )
+                    )
+            if not rows:
+                raise HTTPException(409, "Published pages contain no text")
+            with db:
+                db.execute("DELETE FROM chunks")
+                db.executemany("INSERT INTO chunks VALUES(?,?,?,?,?)", rows)
         (DATA / f"kb-{site}.last").touch()
-        log.info("Bitrix KB sync pages=%s chunks=%s", len(articles), len(rows))
-        return dict(pages=len(articles), chunks=len(rows))
+        return dict(
+            pages=len(set(r[0] for r in rows)), chunks=len(rows), embedded=created
+        )
+
+
+def search(query, limit=4):
+    if not index_path().exists():
+        raise HTTPException(409, "Run /bitrix/kb/sync first")
+    q = unit(embed(query))
+    with closing(sqlite3.connect(index_path())) as db:
+        ranked = sorted(
+            (
+                (math.sumprod(q, array("f", vec)), pid, n, h)
+                for pid, n, h, vec in db.execute(
+                    "SELECT page,part,hash,vector FROM chunks WHERE model=?", (MODEL,)
+                )
+            ),
+            reverse=True,
+        )
+    articles = published(settings.bitrix.kb_site_id)
+    cache = {}
+    hits = []
+    for score, pid, n, h in ranked[:limit]:
+        if pid not in articles:
+            continue
+        if pid not in cache:
+            cache[pid] = list(chunks(articles[pid]))
+        parts = cache[pid]
+        if n < len(parts) and digest(parts[n]) == h:
+            hits.append(
+                dict(
+                    page=pid,
+                    part=n,
+                    title=articles[pid]["title"],
+                    score=round(score, 5),
+                    text=parts[n],
+                )
+            )
+    return hits
 
 
 def start():
