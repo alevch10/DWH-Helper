@@ -147,7 +147,7 @@ def state():
 def poll(manual=False):
     auth = credentials()
     bot = auth["botId"]
-    from app.bitrix import tickets
+    from app.bitrix import tickets, feedback
 
     cfg = settings.bitrix
     if not cfg.tickets_enabled:
@@ -174,6 +174,9 @@ def poll(manual=False):
         events = res["events"]
         count = 0
         for event in events:
+            if cfg.tickets_enabled and event.get("type") == "ONIMBOTV2JOINCHAT":
+                feedback.joined(db, bot, event)
+                continue
             item = extract(event, bot)
             if not item:
                 continue
@@ -183,9 +186,23 @@ def poll(manual=False):
             ).fetchone():
                 continue
             if cfg.tickets_enabled:
-                tickets.receive(
-                    db, bot, int(event["data"]["message"]["authorId"]), mid, text
+                data = event["data"]
+                uid = int(data["message"]["authorId"])
+                question = feedback.handle(
+                    db,
+                    (bot, cfg.project_id, uid),
+                    data["message"]["text"],
+                    data["user"],
                 )
+                if question is not None:
+                    tickets.receive(
+                        db,
+                        bot,
+                        uid,
+                        mid,
+                        text.partition("\n")[0] + "\n" + question,
+                        data["user"],
+                    )
             else:
                 send(text)
             db.execute("INSERT INTO sent VALUES (?,?)", (bot, mid))

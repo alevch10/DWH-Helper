@@ -4,7 +4,7 @@ import logging
 from fastapi import HTTPException
 from app.config.settings import settings
 from .polling import call, send
-from . import robot
+from . import robot, feedback
 
 log = logging.getLogger(__name__)
 HELP = "/help — команды. /find-doctor ФИО — в разработке. В стадии «В работе» обычный текст ответственного отправляется заявителю."
@@ -20,6 +20,7 @@ def stages():
 
 
 def setup(db):
+    feedback.setup(db)
     db.execute(
         "CREATE TABLE IF NOT EXISTS links(bot INTEGER, project INTEGER, employee INTEGER, task INTEGER, cursor INTEGER DEFAULT 0, PRIMARY KEY(bot,project,employee))"
     )
@@ -49,7 +50,7 @@ def post(tid, t, text):
     )
 
 
-def receive(db, bot, uid, mid, text):
+def receive(db, bot, uid, mid, text, user=None):
     setup(db)
     cfg = settings.bitrix
     key = (bot, cfg.project_id, uid)
@@ -61,6 +62,12 @@ def receive(db, bot, uid, mid, text):
         t = task_info(row[0])
         if int(t["status"]) != 5 and int(t.get("stageId") or 0) != board.get("Закрыто"):
             post(row[0], t, text)
+            return
+        feedback.close(db, key, row[0])
+        if (
+            feedback.handle(db, key, text.partition("\n")[2] or text, user or {})
+            is None
+        ):
             return
     if not cfg.operator_id or not board.get("Создано"):
         raise HTTPException(503, "Check operator and stage Создано")
@@ -84,7 +91,7 @@ def receive(db, bot, uid, mid, text):
         "INSERT OR REPLACE INTO links(bot,project,employee,task) VALUES(?,?,?,?)",
         (*key, tid),
     )
-    db.commit()
+    feedback.accepted(db, key, tid, user or {})
     robot.process(tid)
 
 
@@ -156,10 +163,6 @@ def scan(db, bot):
                 )
                 db.commit()
             if done:
-                db.execute(
-                    "DELETE FROM links WHERE bot=? AND project=? AND task=?",
-                    (bot, cfg.project_id, tid),
-                )
-                db.commit()
+                feedback.close(db, (bot, cfg.project_id, uid), tid)
         except Exception as exc:
             log.warning("Task %s scan failed: %s", tid, type(exc).__name__)
