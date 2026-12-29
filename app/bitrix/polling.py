@@ -23,7 +23,10 @@ INTERVAL = 10
 
 
 def call(method, **body):
-    url = settings.bitrix.bot_webhook_url.rstrip("/")
+    url = settings.bitrix.bot_webhook_url
+    if method.startswith(("task.", "tasks.", "landing.", "im.")):
+        url = settings.bitrix.work_webhook_url or url
+    url = url.rstrip("/")
     if not re.fullmatch(r"https://[\w.-]+(:\d+)?/rest/\d+/[\w-]+", url):
         raise HTTPException(503, "Check BITRIX_BOT_WEBHOOK_URL")
     req = urllib.request.Request(
@@ -91,11 +94,11 @@ def target():
     return cfg.recipient_id
 
 
-def send(text):
+def send(text, recipient=None):
     res = call(
         "imbot.v2.Chat.Message.send",
         **credentials(),
-        dialogId=target(),
+        dialogId=str(recipient) if recipient else target(),
         fields={"message": text},
     )
     if not res.get("id") or res.get("failureMap"):
@@ -144,7 +147,11 @@ def state():
 def poll(manual=False):
     auth = credentials()
     bot = auth["botId"]
-    target()
+    from app.bitrix import tickets
+
+    cfg = settings.bitrix
+    if not cfg.tickets_enabled:
+        target()
     with closing(state()) as db, (DATA / "bitrix_v2.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -161,6 +168,8 @@ def poll(manual=False):
             return
         db.execute("UPDATE queue SET attempt=? WHERE bot=?", (now, bot))
         db.commit()
+        if cfg.tickets_enabled:
+            tickets.scan(db, bot)
         res = call("imbot.v2.Event.get", **auth, offset=pos, limit=10)
         events = res["events"]
         count = 0
@@ -173,7 +182,12 @@ def poll(manual=False):
                 "SELECT 1 FROM sent WHERE bot=? AND mid=?", (bot, mid)
             ).fetchone():
                 continue
-            send(text)
+            if cfg.tickets_enabled:
+                tickets.receive(
+                    db, bot, int(event["data"]["message"]["authorId"]), mid, text
+                )
+            else:
+                send(text)
             db.execute("INSERT INTO sent VALUES (?,?)", (bot, mid))
             db.commit()
             count += 1

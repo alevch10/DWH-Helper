@@ -3,7 +3,7 @@ from urllib.parse import parse_qsl
 from contextlib import closing
 from pydantic import BaseModel, Field
 from app.auth.deps import require_write
-from app.bitrix import polling
+from app.bitrix import polling, kb, tickets
 from fastapi import Depends, APIRouter, Request, Response
 from starlette.concurrency import run_in_threadpool
 
@@ -179,3 +179,28 @@ def check() -> dict[str, bool]:
             "imbot.v2.Chat.Message.send",
         )
     }
+
+
+@router.get("/stages", summary="Стадии проекта и их ID")
+def project_stages() -> dict[str, int]:
+    return tickets.stages()
+
+
+@router.get("/kb/sites", summary="Доступные базы знаний групп")
+def sites() -> list[dict]:
+    return kb.listing("landing.site.getList", DELETED="N")
+
+
+@router.get("/kb/pages", summary="Проверить страницы базы, включая пустые")
+def kb_pages(site_id: int = 0) -> list[dict]:
+    return kb.pages(site_id or settings.bitrix.kb_site_id)
+
+
+@router.get("/kb/vector", summary="Доступно ли расширение vector в DWH")
+def vector() -> list[dict]:
+    return kb.vector_status()
+
+
+@router.post("/kb/sync", summary="Обновить только векторы опубликованных страниц")
+def kb_sync() -> dict[str, int]:
+    return kb.sync()
