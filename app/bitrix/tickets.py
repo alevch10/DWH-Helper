@@ -73,8 +73,13 @@ def receive(db, bot, uid, mid, text):
     )
     if cfg.employee_creator:
         fields["CREATED_BY"] = uid
-    result = call("tasks.task.add", fields=fields)["task"]
-    tid = int(result["id"])
+    if cfg.legacy_task_add:
+        result = call("task.item.add", fields=fields)
+    else:
+        result = call("tasks.task.add", fields=fields)["task"]["id"]
+    if not str(result).isdigit() or int(result) < 1:
+        raise HTTPException(502, "Invalid Bitrix task ID")
+    tid = int(result)
     db.execute(
         "INSERT OR REPLACE INTO links(bot,project,employee,task) VALUES(?,?,?,?)",
         (*key, tid),

@@ -152,6 +152,7 @@ class BitrixSettings(BaseModel):
     """Bitrix24 alerts and personal chat relay."""
 
     work_webhook_url: str = Field(default="", repr=False)
+    legacy_task_add: bool = False
     tickets_enabled: bool = False
     project_id: int = 351
     operator_id: int = 0

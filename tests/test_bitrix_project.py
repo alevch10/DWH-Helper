@@ -79,3 +79,16 @@ def test_wrong_site(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         kb.pages(28)
     assert exc.value.status_code == 502
+
+
+def test_legacy_creation(monkeypatch):
+    db = sqlite3.connect(":memory:")
+    cfg = BitrixSettings(operator_id=3228, legacy_task_add=True)
+    monkeypatch.setattr(settings, "bitrix", cfg)
+    api = Mock(side_effect=[{"4144": {"ID": "4144", "TITLE": "Создано"}}, 11800])
+    monkeypatch.setattr(tickets, "call", api)
+    tickets.receive(db, 4048, 22, 10, "test")
+    assert api.call_args.args == ("task.item.add",)
+    fields = api.call_args.kwargs["fields"]
+    assert (fields["GROUP_ID"], fields["STAGE_ID"]) == (351, 4144)
+    assert db.execute("SELECT employee,task FROM links").fetchone() == (22, 11800)
